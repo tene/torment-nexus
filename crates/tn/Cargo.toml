@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -19,6 +20,7 @@ tn-llm.workspace = true
 tn-sim.workspace = true
 tn-store.workspace = true
 tn-world.workspace = true
+tn-web.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true

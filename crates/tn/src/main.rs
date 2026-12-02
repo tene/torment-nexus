@@ -97,6 +97,12 @@ enum Cmd {
         #[arg(long)]
         minds: bool,
     },
+    /// Serve the read-only web log browser.
+    Serve {
+        /// Address to listen on. Keep it on localhost unless you mean to share it.
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        addr: String,
+    },
     /// Print a branch's events, or everything one character experienced.
     Log {
         #[arg(long)]
@@ -313,6 +319,14 @@ async fn main() -> Result<()> {
                 .spent(&format!("run:{run}"), Period::Total)
                 .unwrap_or(0.0);
             eprintln!("\nStopped: {:?}. Spent ${spent:.4}.", stop?);
+            Ok(())
+        }
+        Cmd::Serve { addr } => {
+            let listener = tokio::net::TcpListener::bind(&addr)
+                .await
+                .with_context(|| format!("binding {addr}"))?;
+            eprintln!("Serving the log browser (read-only) at http://{addr}/");
+            axum::serve(listener, tn_web::router(store)).await?;
             Ok(())
         }
         Cmd::Log {

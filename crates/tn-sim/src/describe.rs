@@ -20,8 +20,14 @@ pub fn is_open_container(e: &Entity) -> bool {
     flag(e, "container") && !flag(e, "closed")
 }
 
-pub fn description(e: &Entity) -> &str {
-    e.prop_str("description").unwrap_or("").trim()
+/// An entity's description, with the hard line wraps of a TOML multi-line string
+/// joined back into paragraphs.
+pub fn description(e: &Entity) -> String {
+    let text = e.prop_str("description").unwrap_or("").trim();
+    text.split("\n\n")
+        .map(|para| para.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// Where a character is standing: its direct container if that is a location.

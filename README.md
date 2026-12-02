@@ -10,7 +10,7 @@ branched.
 
 ## Status
 
-Phase 1 (the engine) runs the first scenario, [worlds/amulet.toml](worlds/amulet.toml), from the command line. The web log browser is next.
+Phase 1 (the engine) runs the first scenario, [worlds/amulet.toml](worlds/amulet.toml), from the command line, and `tn serve` browses the log in a web page that updates live.
 
 | Crate | What it does |
 | --- | --- |
@@ -19,6 +19,7 @@ Phase 1 (the engine) runs the first scenario, [worlds/amulet.toml](worlds/amulet
 | `tn-llm` | Provider-neutral requests, Anthropic and OpenAI-compatible adapters, the metered gateway (budgets, rate limits, retries, logging) |
 | `tn-world` | World files (TOML): places, exits, items, characters, watchers; import into the store |
 | `tn-sim` | Minds (LLM agent loop, NPCs, scripted), the resolver, perception rules, and the scheduler |
+| `tn-web` | Read-only web log browser: filters, character views, per-event perceptions, LLM call drill-down, live updates |
 | `tn` | The command line |
 
 ## Try it
@@ -36,6 +37,7 @@ export ANTHROPIC_API_KEY=...          # or whatever variables your backends name
 ./target/release/tn run --world "The Amulet" --max-usd 2 --minds   # --max-beats N, --minutes N
 ./target/release/tn log --world "The Amulet" --character mara      # what Mara experienced
 ./target/release/tn log --world "The Amulet" --all                 # everything, hidden truths included
+./target/release/tn serve                                          # log browser at http://127.0.0.1:8080/
 ```
 
 `tn run` requires `--max-usd`. It stops when a watcher ends the scenario, the
