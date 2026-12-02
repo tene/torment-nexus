@@ -54,6 +54,13 @@ model = "llama3.1"
 price_per_mtok = { input = 0.0, output = 0.0 }
 max_output_tokens = 4000
 
+# Embeddings for memory recall. Optional: without an `embedding` role, recall
+# matches shared words instead.
+# [models.embed]
+# backend = "local"
+# model = "nomic-embed-text"
+# price_per_mtok = { input = 0.0, output = 0.0 }
+
 # ---- Roles: which profile each part of the engine uses by default ----
 # Characters can override this in the world file.
 
@@ -65,7 +72,8 @@ review     = "strong"
 narrator   = "strong"
 worldbuild = "strong"
 judge      = "fast"
-summarize  = "fast"
+summarize  = "fast"     # memory consolidation; minds use their own model if unset
+# embedding  = "embed"  # memory recall; shared words if unset
 ask        = "fast"     # used by `tn ask`
 
 # ---- Budget: hard caps, enforced before every call ----

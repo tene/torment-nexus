@@ -8,6 +8,7 @@
 //! - The store is also the gateway's [`tn_llm::CallSink`].
 
 mod calls;
+mod embeddings;
 mod perspective;
 mod renders;
 
@@ -26,6 +27,7 @@ use tn_core::{
     PerceptionDraft, Sense, StateError, World, WorldId, WorldState, now_ms,
 };
 
+pub use embeddings::text_hash;
 pub use perspective::Perspective;
 pub use renders::{Paragraph, Render};
 

@@ -67,6 +67,7 @@ pub fn llm_minds(
             MindKind::None => continue,
         };
         config.profile = c.model.clone();
+        config.embed_profile = gateway.profile_for_role("embedding").map(str::to_owned);
         let ctx = ctx.clone().actor(c.id.clone());
         out.insert(
             c.id.as_str().into(),

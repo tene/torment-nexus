@@ -20,6 +20,8 @@ pub struct MockBackend {
     queue: Mutex<VecDeque<Result<CompletionResponse, LlmError>>>,
     handler: Option<Box<Handler>>,
     pub requests: Mutex<Vec<CompletionRequest>>,
+    /// Every text embedded, in order.
+    pub embedded: Mutex<Vec<String>>,
 }
 
 impl MockBackend {
@@ -29,6 +31,7 @@ impl MockBackend {
             queue: Mutex::new(VecDeque::new()),
             handler: None,
             requests: Mutex::new(Vec::new()),
+            embedded: Mutex::new(Vec::new()),
         }
     }
 
@@ -112,6 +115,28 @@ impl LlmBackend for MockBackend {
         max_tokens: u32,
     ) -> Value {
         json!({"model": profile.model, "max_tokens": max_tokens, "request": req})
+    }
+
+    /// A bag of words hashed into 64 dimensions: texts sharing words are similar.
+    async fn embed(&self, _model: &str, inputs: &[String]) -> Result<Vec<Vec<f32>>, LlmError> {
+        self.embedded.lock().unwrap().extend(inputs.iter().cloned());
+        Ok(inputs
+            .iter()
+            .map(|t| {
+                let mut v = vec![0.0f32; 64];
+                for w in t
+                    .to_lowercase()
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| w.len() > 3)
+                {
+                    let h = w.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+                        (h ^ b as u64).wrapping_mul(0x100000001b3)
+                    });
+                    v[(h % 64) as usize] += 1.0;
+                }
+                v
+            })
+            .collect())
     }
 
     async fn complete(

@@ -9,11 +9,11 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use thiserror::Error;
-use tn_core::{
-    EntityId, EventKind, Intent, LlmCallId, MetaEvent, Volume, WorldDuration, WorldTime,
-};
+use tn_core::{EntityId, EventKind, Intent, LlmCallId, Volume, WorldDuration, WorldTime};
 use tn_llm::{CallContext, CompletionRequest, ContentBlock, Gateway, Message, ToolDef};
 use tn_store::{Perspective, StoreError};
+
+use crate::memory::{self, Entry};
 
 #[derive(Debug, Error)]
 pub enum SimError {
@@ -119,6 +119,15 @@ pub struct MindConfig {
     pub max_tokens: u32,
     pub rules: String,
     pub tone: String,
+    /// Consolidate memory once this many entries have piled up since the last
+    /// summary.
+    pub summarize_after: usize,
+    /// Entries kept verbatim (not folded into the summary) when consolidating.
+    pub keep_recent: usize,
+    /// Older memories recalled into each turn.
+    pub recall: usize,
+    /// Embedding profile for recall; without one, recall matches words.
+    pub embed_profile: Option<String>,
 }
 
 impl MindConfig {
@@ -132,6 +141,10 @@ impl MindConfig {
             max_tokens: 2000,
             rules: rules.into(),
             tone: tone.into(),
+            summarize_after: 80,
+            keep_recent: 20,
+            recall: 5,
+            embed_profile: None,
         }
     }
 
@@ -142,6 +155,9 @@ impl MindConfig {
             max_steps: 3,
             window: 60,
             max_tokens: 1000,
+            summarize_after: 40,
+            keep_recent: 12,
+            recall: 3,
             ..Self::player(rules, tone)
         }
     }
@@ -171,6 +187,12 @@ pub fn mind_tools(private: bool) -> Vec<ToolDef> {
             "Write a private note to remember something later. Does not end your turn.",
             json!({"title": s("Short title."), "body": s("The note.")}),
             &["title", "body"],
+        ));
+        out.push(tool(
+            "memory_search",
+            "Try to remember something from earlier: search your older memories. Does not end your turn.",
+            json!({"query": s("What you are trying to remember.")}),
+            &["query"],
         ));
         out.push(tool(
             "note_search",
@@ -381,39 +403,6 @@ impl LlmMind {
         ))
     }
 
-    /// Everything this character has perceived and privately recorded, oldest first.
-    async fn transcript(&self, p: &Perspective) -> Result<Vec<String>, SimError> {
-        let mut entries: Vec<(u64, u8, String)> = Vec::new();
-        for perception in p.perceptions(0).await? {
-            entries.push((
-                perception.seq,
-                1,
-                format!("[{}] {}", perception.world_time, perception.text),
-            ));
-        }
-        for e in p.private_events(0).await? {
-            let line = match &e.kind {
-                EventKind::Thought { text } => format!("(You thought: {text})"),
-                EventKind::Note { title, body } => {
-                    format!("(You wrote a note, \"{title}\": {body})")
-                }
-                EventKind::Meta(MetaEvent::Whisper { text, .. }) => {
-                    format!("[From outside the story, not your own thought: {text}]")
-                }
-                _ => continue,
-            };
-            entries.push((e.seq, 0, line));
-        }
-        entries.sort_by_key(|(seq, order, _)| (*seq, *order));
-        let skip = entries.len().saturating_sub(self.config.window);
-        let mut out: Vec<String> = Vec::new();
-        if skip > 0 {
-            out.push(format!("({skip} earlier memories are not shown.)"));
-        }
-        out.extend(entries.into_iter().skip(skip).map(|(_, _, l)| l));
-        Ok(out)
-    }
-
     async fn search_notes(&self, p: &Perspective, query: &str) -> Result<String, SimError> {
         let q = query.to_lowercase();
         let hits: Vec<String> = p
@@ -442,7 +431,101 @@ impl Mind for LlmMind {
     async fn take_turn(&self, turn: TurnContext<'_>) -> Result<TurnOutput, SimError> {
         let p = turn.perspective;
         let system = self.system_prompt(p).await?;
-        let transcript = self.transcript(p).await?;
+        let mut records = Vec::new();
+
+        // Memory: consolidate when enough has piled up, then take what is recent
+        // verbatim and recall a few older things that bear on it.
+        let (entries, mut mem) = memory::load(p).await?;
+        let mut recent: Vec<Entry> = entries
+            .iter()
+            .filter(|e| e.seq > mem.through_seq)
+            .cloned()
+            .collect();
+        if recent.len() > self.config.summarize_after {
+            let cut = recent.len() - self.config.keep_recent.min(recent.len());
+            let name = p.own_entity().await?.map(|e| e.name).unwrap_or_default();
+            match memory::reflect(
+                &self.gateway,
+                &self.ctx,
+                self.config.profile.as_deref(),
+                &name,
+                mem.summary.as_deref(),
+                &recent[..cut],
+            )
+            .await
+            {
+                // A failed reflection is retried next turn; meanwhile the window
+                // still bounds the transcript.
+                Err(e) => tracing::warn!(error = %e, "memory consolidation failed"),
+                Ok((summary, memories, call)) => {
+                    let through_seq = recent[cut - 1].seq;
+                    records.push((
+                        EventKind::Memory {
+                            text: summary.clone(),
+                            through_seq,
+                            summary: true,
+                        },
+                        Some(call),
+                    ));
+                    for m in memories {
+                        mem.durable.push(Entry {
+                            seq: through_seq,
+                            text: format!("(A memory: {m})"),
+                        });
+                        records.push((
+                            EventKind::Memory {
+                                text: m,
+                                through_seq,
+                                summary: false,
+                            },
+                            Some(call),
+                        ));
+                    }
+                    mem.summary = Some(summary);
+                    mem.through_seq = through_seq;
+                    recent.drain(..cut);
+                }
+            }
+        }
+        let older: Vec<Entry> = entries
+            .iter()
+            .filter(|e| e.seq <= mem.through_seq)
+            .cloned()
+            .chain(mem.durable.iter().cloned())
+            .collect();
+        let query = recent
+            .iter()
+            .rev()
+            .take(3)
+            .map(|e| e.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let recalled = memory::recall(
+            &self.gateway,
+            self.config.embed_profile.as_deref(),
+            p,
+            &query,
+            &older,
+            self.config.recall,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "memory recall failed");
+            Vec::new()
+        });
+        let skip = recent.len().saturating_sub(self.config.window);
+        let mut transcript: Vec<String> = Vec::new();
+        if let Some(s) = &mem.summary {
+            transcript.push(format!("(Summary of your earlier memories: {s})"));
+        }
+        if !recalled.is_empty() {
+            transcript.push("(Things from earlier that come to mind:)".into());
+            transcript.extend(recalled.iter().map(|e| format!("  {}", e.text)));
+        }
+        if skip > 0 {
+            transcript.push(format!("({skip} earlier moments are not shown.)"));
+        }
+        transcript.extend(recent.iter().skip(skip).map(|e| e.text.clone()));
         let inventory: Vec<String> = p
             .inventory()
             .await?
@@ -475,7 +558,6 @@ impl Mind for LlmMind {
             req = req.tool(t);
         }
 
-        let mut records = Vec::new();
         let mut nudged = false;
         for _ in 0..self.config.max_steps {
             let out = self.gateway.complete(&self.ctx, &req).await?;
@@ -520,6 +602,27 @@ impl Mind for LlmMind {
                         let body = arg(&input, "body").unwrap_or("").to_owned();
                         records.push((EventKind::Note { title, body }, call));
                         Ok("Saved.".to_owned())
+                    }
+                    "memory_search" if self.config.private_tools => {
+                        let q = arg(&input, "query").unwrap_or("");
+                        let hits = memory::recall(
+                            &self.gateway,
+                            self.config.embed_profile.as_deref(),
+                            p,
+                            q,
+                            &older,
+                            5,
+                        )
+                        .await
+                        .unwrap_or_default();
+                        Ok(if hits.is_empty() {
+                            "Nothing comes to mind.".to_owned()
+                        } else {
+                            hits.into_iter()
+                                .map(|e| e.text)
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
                     }
                     "note_search" if self.config.private_tools => Ok(self
                         .search_notes(p, arg(&input, "query").unwrap_or(""))

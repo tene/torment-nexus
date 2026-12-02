@@ -4,6 +4,7 @@
 
 pub mod describe;
 pub mod engine;
+pub mod memory;
 pub mod mind;
 pub mod perceive;
 pub mod resolver;

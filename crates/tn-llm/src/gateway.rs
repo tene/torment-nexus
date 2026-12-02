@@ -228,6 +228,11 @@ impl Gateway {
     }
 
     /// The profile a call would use: the request's override, else the role's default.
+    /// The profile a role maps to, if any.
+    pub fn profile_for_role(&self, role: &str) -> Option<&str> {
+        self.roles.get(role).map(String::as_str)
+    }
+
     pub fn resolve_profile(
         &self,
         ctx: &CallContext,
@@ -329,6 +334,14 @@ impl Gateway {
             response,
             cost_usd: cost,
         })
+    }
+
+    /// A stable name for what a profile's embeddings come from (backend and
+    /// model), so cached vectors are never mixed across models.
+    pub fn embedding_key(&self, profile: &str) -> Option<String> {
+        self.models
+            .get(profile)
+            .map(|p| format!("{}/{}", p.backend, p.model))
     }
 
     /// Embed texts with the given profile. Not budgeted or logged yet: nothing uses
