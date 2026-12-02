@@ -29,7 +29,7 @@ budget, and the call is refused once the budget is spent.
 The smallest thing that is recognizably the engine. A hand-built world, a few
 agents with conflicting goals, and a way to read what happened.
 
-**World** (a TOML file, imported as events):
+**World** (generic fantasy, a TOML file imported as events):
 
 - 5 or 6 rooms with a couple of loops in the graph. For example: a village
   square, a tavern, a cellar under the tavern, a shrine, a forest path, and a
@@ -90,6 +90,7 @@ get stuck. Those numbers tune everything after.
 
 - Narrator: scene segmentation, per-character prose, style settings, render
   cache (§10).
+- Content profile applied by the narrator and generators (§10.4).
 - Story reader in the UI with perspective switching by world time, and "behind
   the curtain" from any paragraph.
 - Memory consolidation and retrieval with embeddings (§7.3, §9.5).
@@ -98,6 +99,7 @@ get stuck. Those numbers tune everything after.
 
 ## Phase 3: Branches and human levers
 
+- Password-protected write access; the UI stays read-only without it (§16.1).
 - Forking, edit-and-resume, inject (§4.4).
 - Branch tree view.
 - Whisper, inject, set goals, promote/demote, change a character's model (§13).
@@ -121,7 +123,11 @@ get stuck. Those numbers tune everything after.
   precedent log (§8.3).
 - Review step for big rulings.
 - Watchers with LLM judges, quests, achievements, XP, sheet changes as rewards
-  (§11).
+  (§11.1).
+- Development choices: pending choices, the `choose` tool, validation and
+  approval, generated options (§11.2).
+- Catalogs and point-buy character creation with an insertion step (§11.3).
+- Second test scenario: a contained spaceship.
 
 ## Phase 6: The world beyond the players
 
@@ -139,6 +145,8 @@ get stuck. Those numbers tune everything after.
 
 ## Later
 
+- A Worm campaign: characters built through an imported CYOA catalog, then
+  inserted into the world (§11.3).
 - Training-data export from the log (prompts, outcomes, renders, reader stars).
 - Pacing mode tied to the wall clock, for watching live.
 - Postgres store for hosting.

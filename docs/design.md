@@ -47,7 +47,9 @@ of them.
 
 ### Non-goals for now
 
-- Multi-user hosting, accounts, permissions. It is a single-owner app at first.
+- Multi-user hosting and accounts. It is a single-owner app at first, readable
+  by anyone you let in, with a password for anything that changes the world
+  (§16.1).
 - Real-time pacing tied to the wall clock. The simulation runs as fast as the
   budget allows; the UI streams what happens.
 - Model training. The log is designed to be exportable as training data later,
@@ -229,6 +231,11 @@ Ways to branch:
   allowed. If so, the engine forks at the target time and writes a `Private`
   "memories of the abandoned timeline" event for that character at the fork
   point. The old branch stays as it was; the reader sees both.
+
+  The first version gives this power to one character at a time, and the
+  story follows that traveller. When they leave a timeline, its branch
+  **pauses** at the fork rather than running on without them. A paused branch
+  is still readable and can be resumed by hand.
 
 Because derived things (state, prose renders, embeddings) are keyed by branch
 and seq, a fork only invalidates what comes after the fork point.
@@ -426,6 +433,14 @@ Each turn is one short agentic loop:
    `message`, `post`. That call becomes the intent.
 
 The agent's free text and `think` output are stored as `Private` thoughts.
+
+**The agent knows; the character may not.** The agent's system prompt says
+plainly that it is playing a character and gives it the sheet. The character
+itself knows only what the sheet says, so a character is "aware it is simulated"
+only if its description says so. Tools are described as in-world abilities
+(speaking, moving, a guild's sending stone), never as game mechanics. The one
+exception is out-of-character choices such as character creation (§11.2), where
+the agent is asked to decide as the character's author.
 
 **Memory consolidation.** Every so often (end of scene, or every N turns) a
 reflection pass writes a new rolling summary and a few durable memories. Both
@@ -648,7 +663,28 @@ world time `t` opens the other character's story at the scene containing `t`.
 Switching to "behind the curtain" at any sentence shows the events it came from,
 the agent transcript that produced each intent, and the resolver's reasoning.
 
-## 11. Watchers, quests, XP and achievements
+### 10.4 Tone and content settings
+
+Each world, and optionally each reader, has a **content profile**: a prose
+section describing tone and explicit-content guidelines, written by the owner.
+There are no built-in limits beyond what the owner writes.
+
+The profile is applied in two places:
+
+- **Generation.** Worldbuilder, location agents and the director get the
+  profile, so the world they create fits it.
+- **Narration.** The narrator follows it when turning events into prose. Events
+  beyond the profile are summarized tastefully rather than described in
+  detail. The event log itself is unchanged, so a reader with a different
+  profile can see a fuller rendering of the same story.
+
+Models differ a lot in what they will write, so the content profile works
+alongside per-role model choice (§14.2). Trying less filtered open models for
+some roles is an explicit use case.
+
+## 11. Watchers, quests, XP and progression
+
+### 11.1 Watchers
 
 A **watcher** is a standing query over new events, with effects.
 
@@ -679,6 +715,102 @@ whose effect is "scenario complete", plus metrics.
 
 Watchers can also notify a character (a quest giver learns the deed is done),
 the director, or the human.
+
+### 11.2 Development choices: level-ups, skills and perks
+
+Watchers decide *when* a character has earned something. What they earned is
+often a **choice**: pick a perk, spend skill points, choose a power. The
+character's own mind makes that choice, through a pending-choice mechanism.
+
+```rust
+pub struct Choice {
+    pub id: ChoiceId,
+    pub character: EntityId,
+    pub prompt: String,           // "You have reached level 3. Choose one perk."
+    pub frame: ChoiceFrame,       // InCharacter or OutOfCharacter
+    pub options: OptionSource,    // fixed list, catalog query, or generated
+    pub rules: PickRules,         // pick N, allocate points, budget, prereqs, exclusions
+    pub timing: ChoiceTiming,     // next turn, next rest, before insertion
+    pub approval: Approval,       // auto, resolver review, or human approval
+    pub default: Option<Pick>,    // used if the choice expires
+}
+
+pub enum PickRules {
+    PickN { n: u32 },                                  // "choose one perk"
+    Allocate { points: u32, caps: Caps },              // "spend 5 skill points"
+    PointBuy { budget: i32, drawbacks_grant: bool },   // CYOA style, drawbacks add points
+}
+```
+
+The flow:
+
+1. A watcher fires with an `OfferChoice` effect (or a ruleset hook, such as
+   "every 1000 XP"). The engine writes a `ChoiceOffered` event, private to that
+   character.
+2. On the character's next suitable turn (set by `timing`: right away, or
+   during the next rest or downtime), the context builder lists pending choices
+   and the mind gets a `choose(choice_id, picks, reasoning)` tool. Choices never
+   block the simulation; a character can leave one pending and act.
+3. Code validates the picks against `rules`: costs, budget, prerequisites,
+   exclusions, caps. Invalid picks come back to the mind with the reason.
+4. If `approval` asks for it, the resolver checks narrative fit ("can a
+   pacifist monk take Brutal Strike?"), or the pick waits for the human in the
+   UI.
+5. The engine writes a `ChoiceMade` event and the `StateChange` ops that apply
+   it to the sheet. The agent's reasoning is kept as a private thought, so a
+   reader can open "why did she take the fire perk?".
+
+**In character or out of character.** An *in-character* choice is framed as
+something the character does in the world: training during downtime,
+meditating on a new technique. It can take world time, like any other action.
+An *out-of-character* choice is framed to the agent as the character's author
+deciding (§7.3); character creation always works this way, because the
+character does not exist yet.
+
+**Where options come from.**
+
+- **Fixed lists** in the ruleset: "choose one of these four perks".
+- **Catalog queries**: everything in a catalog (§11.3) whose prerequisites the
+  character meets, optionally filtered by tags.
+- **Generated options**: an LLM proposes two or three options grounded in what
+  the character actually did ("you spent the last arc picking locks, so..."),
+  so growth follows play. Generated options are saved to a catalog when picked,
+  so the same perk means the same thing later.
+
+### 11.3 Catalogs, point-buy and CYOA character creation
+
+A **catalog** is structured data for anything pickable: perks, skills, spells,
+powers, drawbacks, missions. Each entry has an id, name, category, cost,
+prerequisites, exclusions, tags, a description, and what it grants: sheet
+changes, rules text the resolver should use, watchers (for missions), or items.
+
+```toml
+[[entry]]
+id = "fire-affinity"
+category = "perk"
+cost = 2
+requires = ["level>=3"]
+excludes = ["frost-affinity"]
+grants.sheet = "Resistant to heat; fire spells cost half."
+grants.rules = "rules/fire-affinity.md"
+```
+
+Catalogs make **CYOA-style character creation** a sequence of out-of-character
+choices before a character enters the world. Something like the Worm
+Interactive CYOA maps onto it directly:
+
+1. **Build phase.** The agent receives the character concept and a point
+   budget, then makes a series of `PointBuy` choices across catalog sections:
+   powers, perks, drawbacks (which add points), and starting conditions. Each
+   section can be its own choice, in order, so later sections see earlier picks.
+2. **Grants.** Powers become sheet abilities plus rules documents for the
+   resolver. Drawbacks become sheet limits, hidden facts, or watchers that make
+   trouble. Missions become quests (§11.1) with their rewards.
+3. **Insertion.** The worldbuilder places the character in the world, consistent
+   with their picks (a starting location, a cover identity, faction ties).
+
+Catalogs are imported from files you supply. The engine provides the format
+and an importer; it does not ship third-party content such as a specific CYOA.
 
 ## 12. Offscreen world: factions and the director
 
@@ -712,8 +844,10 @@ The human is primarily a reader and curator. Light-touch levers, all recorded as
 `Meta` events and all able to start a new branch:
 
 - **Curate.** Star, label, and prune branches. Pick which branch is canon.
-- **Whisper.** Put an idea into a character's next turn, either as their own
-  intuition or as an outside voice, set per whisper.
+- **Whisper.** Put a message into a character's next turn. It is always
+  clearly marked as coming from outside the character. To make something the
+  character's own idea, edit their thoughts instead (edit and fork), which is
+  recorded as an edit.
 - **Inject.** Drop an event into a location (a storm, a stranger, a letter).
 - **Edit and fork.** Change any event and resume from there.
 - **Set goals.** Add or change a character's goals, or create a new character.
@@ -832,7 +966,7 @@ applicable layer would be exceeded:
 ```toml
 [budget]
 global_daily_usd   = 10.00
-global_monthly_usd = 100.00
+global_monthly_usd = 300.00
 
 [budget.world.default]
 daily_usd = 5.00
@@ -878,6 +1012,16 @@ HTML (`askama` or `maud` templates) with `htmx` for interactivity and a
 WebSocket for live events. It is quick to build and keeps the project in one
 language. If the UI later needs heavy client-side state (a map view, a branch
 tree editor), we can add a TypeScript SPA or Leptos against the same JSON API.
+
+### 16.1 Access
+
+The UI is **read-only by default**: anyone who can reach it can browse logs and
+stories. Anything that changes the world (running, pausing, budgets, edits,
+forks, whispers, possession) requires a password set in the config. The
+password unlocks a session cookie; no user accounts. This is enough for one
+owner sharing a read-only view with friends.
+
+### 16.2 Views
 
 Views, roughly in build order:
 
@@ -957,21 +1101,30 @@ stored the same way.
 | Boring stories | Conflicting goals by design, dice, factions, director, reader curation. |
 | Provider differences in tool calling | Our own neutral format with adapter tests against recorded fixtures. |
 
-## 20. Open questions
+## 20. Decisions and open questions
 
-These are the decisions this draft could not settle without you.
+### 20.1 Decided
 
-1. **First test world.** What setting and tone do you want for milestone 1:
-   generic fantasy, something modern, or a specific fictional world?
-2. **Do characters know they are simulated?** I would say no, and present
-   tools as in-world abilities. Is that what you want, or is an aware,
-   game-like framing more fun?
-3. **Whispers.** Should a whisper arrive as the character's own idea by default,
-   or as an outside voice they can choose to ignore?
-4. **In-world time travel.** When a character rewinds their own past, should the
-   abandoned branch keep running in the background, or freeze?
-5. **Default budget.** What daily and monthly caps should ship as defaults?
-6. **Content settings.** Any limits on violence or mature content the
-   generators should follow by default?
-7. **Single user.** Is it fine to assume one local owner, with no login, until
-   federation work starts?
+1. **First test world:** generic fantasy for milestone 1. A spaceship (a small,
+   contained environment) is a good second scenario. Worm, with characters
+   built through a CYOA, is a longer-term target (§11.3).
+2. **Simulation awareness:** the agent knows it is playing a character; the
+   character knows only what its sheet says. Tools are presented as in-world
+   abilities (§7.3).
+3. **Whispers** are always marked as from outside. Making an idea the
+   character's own means editing their thoughts (§13).
+4. **Time travel** goes to one character first. Abandoned branches pause (§4.4).
+5. **Default budget:** $10 per day, $300 per month (§15.1).
+6. **Content:** an owner-written content profile, applied in generation and in
+   narration, with no built-in limits (§10.4).
+7. **Access:** read-only by default, password for anything that changes the
+   world (§16.1).
+
+### 20.2 Still open
+
+1. **Who approves development choices by default?** I suggest automatic with
+   code validation, and resolver review only for choices that grant powers. You
+   can switch a character or world to human approval.
+2. **Spaceship scenario goal.** If we build it as the second test, what should
+   the agents be trying to do (repair the ship, find a stowaway, take over the
+   bridge)?
