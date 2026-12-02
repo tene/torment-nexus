@@ -41,6 +41,8 @@ pub struct WorldFile {
     pub items: Vec<ItemDef>,
     #[serde(default, rename = "character")]
     pub characters: Vec<CharacterDef>,
+    #[serde(default, rename = "channel")]
+    pub channels: Vec<ChannelDef>,
     #[serde(default, rename = "watcher")]
     pub watchers: Vec<WatcherDef>,
 }
@@ -131,6 +133,23 @@ pub struct ItemDef {
     /// `key = "iron_key"`, `hidden = true`, `fixed = true`.
     #[serde(default)]
     pub props: toml::Table,
+}
+
+/// An in-world channel (design §7.3): a place without bodies where members
+/// perceive each other's posts. A direct-message thread, a guild's sending
+/// stones, a gossip board.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelDef {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// Character ids who can always post and receive. Anyone carrying an item
+    /// with `channel = "<this id>"` in its props can too, so a sending stone
+    /// passes its access on with it.
+    #[serde(default)]
+    pub members: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,6 +278,17 @@ impl WorldFile {
                 "entity #{i}: {e} (items must be listed after their containers)"
             ))
         })?;
+        for ch in &self.channels {
+            add(&ch.id)?;
+            for m in &ch.members {
+                if !self.characters.iter().any(|c| &c.id == m) {
+                    return Err(WorldError::Invalid(format!(
+                        "channel {} has unknown member {m}",
+                        ch.id
+                    )));
+                }
+            }
+        }
         for c in &self.characters {
             for k in &c.knows {
                 if !self.characters.iter().any(|o| &o.id == k) {
@@ -368,6 +398,18 @@ impl WorldFile {
                 kind: EntityKind::Item,
                 name: i.name.clone(),
                 container: Some(i.container.as_str().into()),
+                props,
+            });
+        }
+        for ch in &self.channels {
+            let mut props = tn_core::Props::new();
+            props.insert("description".into(), json!(ch.description));
+            props.insert("members".into(), json!(ch.members));
+            ops.push(StateOp::Create {
+                id: ch.id.as_str().into(),
+                kind: EntityKind::Channel,
+                name: ch.name.clone(),
+                container: None,
                 props,
             });
         }

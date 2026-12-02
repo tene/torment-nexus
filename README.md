@@ -10,7 +10,7 @@ branched.
 
 ## Status
 
-Phase 1 (the engine) runs the first scenario, [worlds/amulet.toml](worlds/amulet.toml), from the command line, and `tn serve` browses the log in a web page that updates live. Phase 2 has begun: the narrator renders any character's experience as prose, the web UI has a story reader, the referee can bring everyday objects into a scene, and characters keep long-term memory.
+Phase 1 (the engine) runs the first scenario, [worlds/amulet.toml](worlds/amulet.toml), from the command line, and `tn serve` browses the log in a web page that updates live. Phase 2 has begun: the narrator renders any character's experience as prose, the web UI has a story reader, the referee can bring everyday objects into a scene, characters keep long-term memory, strangers appear by how they look until introduced, and characters can message each other over in-world channels.
 
 | Crate | What it does |
 | --- | --- |
@@ -58,6 +58,13 @@ character's `looks` field) and refer to them by a handle instead of their id. Na
 are learned by hearing them: saying your own name, or being addressed by name. The
 referee can also introduce people, and an equipped item with a `disguise` prop
 changes how its wearer looks and stops anyone recognizing them.
+
+In-world channels (`[[channel]]` in a world file) carry messages between
+characters wherever they are: a letter thread, a guild's sending stones, a
+gossip board. Listed `members` can always use a channel; anyone carrying an item
+with `channel = "<id>"` in its props can too, so access changes hands with the
+item. Posts arrive signed with the sender's name, and onlookers see someone speak
+into the item.
 
 Long runs don't drown a character's prompt. Once enough has piled up, the
 `summarize` role folds older moments into a private summary and a few specific

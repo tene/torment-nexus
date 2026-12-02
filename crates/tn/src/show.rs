@@ -126,6 +126,9 @@ pub fn event_line(ev: &Event, n: &Names, all: bool) -> Option<String> {
                 .unwrap_or_default();
             format!("{} {verb}{to}: \"{text}\"", n.of(speaker))
         }
+        EventKind::Message { channel, text } => {
+            format!("{who} sends to {}: \"{text}\"", n.of(channel))
+        }
         EventKind::Outcome {
             summary,
             hidden_truth,

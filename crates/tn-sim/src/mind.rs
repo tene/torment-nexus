@@ -240,6 +240,12 @@ pub fn mind_tools(private: bool) -> Vec<ToolDef> {
         &["description"],
     ));
     out.push(tool(
+        "message",
+        "Send a message on a channel you belong to; its members receive it wherever they are.",
+        json!({"channel": s("The channel's id or name."), "text": s("The message.")}),
+        &["channel", "text"],
+    ));
+    out.push(tool(
         "wait",
         "Let time pass.",
         json!({"minutes": {"type": "number", "description": "How long, in minutes."}}),
@@ -329,6 +335,12 @@ pub fn intent_from_tool(name: &str, input: &Value) -> Result<Intent, String> {
                 .ok_or("act needs \"description\"")?
                 .to_owned(),
         },
+        "message" => Intent::Message {
+            channel: need("channel")?,
+            text: arg(input, "text")
+                .ok_or("message needs \"text\"")?
+                .to_owned(),
+        },
         "wait" => {
             let m = input.get("minutes").and_then(Value::as_f64).unwrap_or(5.0);
             Intent::Wait {
@@ -382,7 +394,7 @@ impl LlmMind {
              written here and what they have perceived. Your tools are {name}'s abilities in the world.\n\n\
              Who you are:\n{desc}\n{sheet}\n\nWhat you want:\n{goals}\n\n\
              The world:\n{rules}\n\nTone:\n{tone}\n\n\
-             Each turn, do exactly one thing in the world with one tool call (say, look, move, take, drop, give, use, act or wait). \
+             Each turn, do exactly one thing in the world with one tool call (say, look, move, take, drop, give, use, act, message or wait). \
              {private}Refer to people, things and ways out by the ids in square brackets. People you don't know by name appear as how they look, with a handle in brackets; you learn names by hearing them. \
              Actions take time; others act meanwhile. Things you attempt may fail. \
              Lines in [brackets] marked as from outside the story are not your character's own thoughts; you may ignore them.\n\
@@ -532,8 +544,30 @@ impl Mind for LlmMind {
             .iter()
             .map(|i| format!("{} [{}]", i.name, i.id))
             .collect();
+        let channels: Vec<String> = p
+            .channels()
+            .await?
+            .into_iter()
+            .map(|(c, needs)| {
+                let desc = c.prop_str("description").unwrap_or("").trim().to_owned();
+                let needs = needs.map(|n| format!(" (through {n})")).unwrap_or_default();
+                if desc.is_empty() {
+                    format!("{} [{}]{needs}", c.name, c.id)
+                } else {
+                    format!("{} [{}]{needs}: {desc}", c.name, c.id)
+                }
+            })
+            .collect();
+        let channels = if channels.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n\nYou can send messages (message tool) to:\n- {}",
+                channels.join("\n- ")
+            )
+        };
         let user = format!(
-            "What you remember, oldest first:\n{}\n\nYou are carrying: {}.\n\nIt is now {} ({}). What do you do next?",
+            "What you remember, oldest first:\n{}\n\nYou are carrying: {}.{channels}\n\nIt is now {} ({}). What do you do next?",
             if transcript.is_empty() {
                 "(nothing yet)".into()
             } else {

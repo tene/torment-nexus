@@ -164,7 +164,11 @@ impl Engine {
         // Each observer reads people they don't know by name as what they look like.
         if !perceptions.is_empty() {
             let (_, state) = self.store.head_state(self.branch).await?;
-            for p in &mut perceptions {
+            // Posts on a channel are signed, not seen, so they keep their names.
+            for p in perceptions
+                .iter_mut()
+                .filter(|p| p.channel != tn_core::Sense::Message)
+            {
                 p.text = recognize::for_observer(&state, &p.observer, &p.text);
             }
         }
@@ -622,6 +626,7 @@ impl Engine {
                 .unwrap_or("");
             let text = &p.text;
             if (!first.is_empty() && text.contains(first))
+                || p.channel == tn_core::Sense::Message
                 || text.contains(" to you")
                 || text.contains("shout")
             {

@@ -18,6 +18,7 @@ use tn_core::{
 use tn_llm::{CallContext, CompletionRequest, ContentBlock, Gateway, Message, ToolDef};
 
 use crate::SimError;
+use crate::channels;
 use crate::describe::{
     description, exists_at, find, is_fixed, is_open_container, location_of, look_around, look_at,
     name_of,
@@ -116,7 +117,7 @@ pub fn failure(actor: &EntityId, actor_text: &str, summary: String) -> Effect {
     }
 }
 
-enum Fast {
+pub(crate) enum Fast {
     Done(Vec<Effect>, WorldDuration),
     NeedsRuling,
 }
@@ -128,7 +129,7 @@ fn speech_duration(text: &str) -> WorldDuration {
 
 /// Resolve an unambiguous intent against `state`, updating it.
 #[cfg(test)]
-fn fast_path(state: &mut WorldState, actor: &EntityId, intent: &Intent) -> Fast {
+pub(crate) fn fast_path(state: &mut WorldState, actor: &EntityId, intent: &Intent) -> Fast {
     fast_path_with(state, actor, intent, Improvise::Mundane)
 }
 
@@ -428,7 +429,25 @@ fn fast_path_with(
             let d = WorldDuration(duration.0.clamp(10_000, 2 * 3_600_000));
             Fast::Done(vec![], d)
         }
-        Intent::Message { .. } => fail("You have no way to send messages here.".into()),
+        Intent::Message { channel, text } => {
+            let Some(ch) = channels::find_channel(state, actor, channel.as_str()) else {
+                return fail(format!("You have no way to reach \"{channel}\"."));
+            };
+            Fast::Done(
+                vec![Effect {
+                    actor: actor.clone(),
+                    ops: vec![],
+                    kind: EventKind::Message {
+                        channel: ch.id.clone(),
+                        text: text.clone(),
+                    },
+                    visibility: Visibility::Perceivable,
+                    perceptions: channels::post(state, actor, ch, text),
+                    call: None,
+                }],
+                speech_duration(text),
+            )
+        }
         Intent::Act { .. } | Intent::Use { .. } => Fast::NeedsRuling,
     }
 }
