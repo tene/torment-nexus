@@ -2080,7 +2080,9 @@ dependencies = [
  "tempfile",
  "tn-core",
  "tn-llm",
+ "tn-sim",
  "tn-store",
+ "tn-world",
  "tokio",
  "toml",
  "tracing",
@@ -2119,11 +2121,19 @@ name = "tn-sim"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures",
+ "serde",
+ "serde_json",
+ "tempfile",
  "thiserror",
  "tn-core",
  "tn-llm",
  "tn-store",
+ "tn-world",
  "tokio",
+ "toml",
+ "tracing",
+ "ulid",
 ]
 
 [[package]]
@@ -2140,6 +2150,19 @@ dependencies = [
  "tn-llm",
  "tokio",
  "ulid",
+]
+
+[[package]]
+name = "tn-world"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tn-core",
+ "tn-store",
+ "tokio",
+ "toml",
 ]
 
 [[package]]

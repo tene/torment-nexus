@@ -1,10 +1,10 @@
 //! `tn`: the Torment Nexus command line.
 //!
-//! Phase 0 commands check configuration, make test calls through the metered
-//! gateway, and inspect budgets and the call log. Simulation commands come in
-//! phase 1.
+//! Commands check configuration, make test calls through the metered gateway,
+//! import worlds, run the simulation under a spend cap, and read the log.
 
 mod config;
+mod show;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -72,6 +72,44 @@ enum Cmd {
     },
     /// Print one LLM call in full, as JSON.
     Call { id: String },
+    /// Import a world file, creating the world and its main branch.
+    Import { file: PathBuf },
+    /// List worlds and their branches.
+    Worlds,
+    /// Run the simulation on a branch until the scenario ends or a limit is hit.
+    Run {
+        /// World name or id.
+        #[arg(long)]
+        world: String,
+        /// Branch label or id (default: main).
+        #[arg(long)]
+        branch: Option<String>,
+        /// Spend cap for this run, in US dollars. Required.
+        #[arg(long)]
+        max_usd: f64,
+        /// Stop after this many beats.
+        #[arg(long)]
+        max_beats: Option<u64>,
+        /// Stop once this much world time has passed, in minutes.
+        #[arg(long)]
+        minutes: Option<i64>,
+        /// Also print private thoughts, notes and intents as they happen.
+        #[arg(long)]
+        minds: bool,
+    },
+    /// Print a branch's events, or everything one character experienced.
+    Log {
+        #[arg(long)]
+        world: String,
+        #[arg(long)]
+        branch: Option<String>,
+        /// Show only what this character perceived, thought and wrote.
+        #[arg(long)]
+        character: Option<String>,
+        /// Include state changes and private records.
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[tokio::main]
@@ -177,6 +215,125 @@ async fn main() -> Result<()> {
             let call = store.call(id).await?.context("no such call")?;
             println!("{}", serde_json::to_string_pretty(&call)?);
             Ok(())
+        }
+        Cmd::Import { file } => {
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            let wf = tn_world::WorldFile::parse(&text)?;
+            let (world, branch) = tn_world::import(&store, &wf).await?;
+            println!(
+                "Imported \"{}\" as world {} (branch main: {}).",
+                world.name, world.id, branch.id
+            );
+            println!("Run it with: tn run --world {:?} --max-usd 1", world.name);
+            Ok(())
+        }
+        Cmd::Worlds => {
+            for w in store.worlds().await? {
+                println!("{}  {}", w.id, w.name);
+                for b in store.branches(w.id).await? {
+                    let head = store.head_seq(b.id).await?;
+                    let paused = if b.paused { "  (paused)" } else { "" };
+                    println!("    {}  {:<12} {head} events{paused}", b.id, b.label);
+                }
+            }
+            Ok(())
+        }
+        Cmd::Run {
+            world,
+            branch,
+            max_usd,
+            max_beats,
+            minutes,
+            minds,
+        } => {
+            if max_usd.is_nan() || max_usd <= 0.0 {
+                bail!("--max-usd must be positive");
+            }
+            let (w, b) = show::find_branch(&store, &world, branch.as_deref()).await?;
+            if b.paused {
+                bail!("branch {} is paused", b.label);
+            }
+            let wf = tn_world::load_definition(&store, w.id).await?;
+            let gw = Arc::new(Gateway::from_config(&cfg.llm, Arc::new(store.clone())).await?);
+            let run = ulid::Ulid::new().to_string();
+            gw.add_cap(Cap {
+                scope: format!("run:{run}"),
+                period: Period::Total,
+                usd: max_usd,
+            })?;
+            let ctx = CallContext::default()
+                .world(w.id.to_string())
+                .branch(b.id.to_string())
+                .run(run.clone());
+            let minds_map = tn_sim::llm_minds(&wf, &gw, &ctx);
+            let resolver = tn_sim::Resolver::new(
+                gw.clone(),
+                wf.world.rules.clone(),
+                wf.world.tone.clone(),
+                ctx,
+            );
+            let config = tn_sim::EngineConfig {
+                run_id: run.clone(),
+                max_beats,
+                ..Default::default()
+            };
+            let mut engine =
+                tn_sim::Engine::new(store.clone(), b.id, wf, minds_map, resolver, config).await?;
+            if let Some(m) = minutes {
+                engine.run_for(tn_core::WorldDuration::minutes(m));
+            }
+            eprintln!(
+                "Running {} / {} from {} with a ${max_usd:.2} cap (run {run}).",
+                w.name,
+                b.label,
+                engine.now()
+            );
+            let mut rx = engine.subscribe();
+            let names = show::Names::load(&store, b.id).await?;
+            let printer = tokio::spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) => {
+                            if let Some(line) = show::event_line(&ev, &names, minds) {
+                                println!("{line}");
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            eprintln!("({n} events not shown; see `tn log`)");
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            let stop = engine.run().await;
+            drop(engine);
+            let _ = printer.await;
+            let spent = gw
+                .spent(&format!("run:{run}"), Period::Total)
+                .unwrap_or(0.0);
+            eprintln!("\nStopped: {:?}. Spent ${spent:.4}.", stop?);
+            Ok(())
+        }
+        Cmd::Log {
+            world,
+            branch,
+            character,
+            all,
+        } => {
+            let (_, b) = show::find_branch(&store, &world, branch.as_deref()).await?;
+            let names = show::Names::load(&store, b.id).await?;
+            match character {
+                Some(c) => show::character_log(&store, b.id, &c, &names).await,
+                None => {
+                    for ev in store.events(b.id, &tn_store::EventQuery::default()).await? {
+                        if let Some(line) = show::event_line(&ev, &names, all) {
+                            println!("{line}");
+                        }
+                    }
+                    Ok(())
+                }
+            }
         }
     }
 }

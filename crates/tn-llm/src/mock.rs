@@ -12,9 +12,13 @@ use crate::error::LlmError;
 use crate::types::{CompletionRequest, CompletionResponse, ContentBlock, StopReason, Usage};
 
 /// Returns queued responses in order and records every request it receives.
+type Handler = dyn Fn(&CompletionRequest) -> Result<CompletionResponse, LlmError> + Send + Sync;
+
+/// Answers from a queue, or from a handler function when the queue is empty.
 pub struct MockBackend {
     name: String,
     queue: Mutex<VecDeque<Result<CompletionResponse, LlmError>>>,
+    handler: Option<Box<Handler>>,
     pub requests: Mutex<Vec<CompletionRequest>>,
 }
 
@@ -23,7 +27,37 @@ impl MockBackend {
         Self {
             name: name.into(),
             queue: Mutex::new(VecDeque::new()),
+            handler: None,
             requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// A backend that computes each response from the request.
+    pub fn with_handler(
+        name: impl Into<String>,
+        f: impl Fn(&CompletionRequest) -> Result<CompletionResponse, LlmError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            handler: Some(Box::new(f)),
+            ..Self::new(name)
+        }
+    }
+
+    /// A tool-call response, for handlers to build replies with.
+    pub fn tool_call(name: &str, input: Value) -> CompletionResponse {
+        CompletionResponse {
+            content: vec![ContentBlock::ToolUse {
+                id: format!("call_{}", ulid::Ulid::new()),
+                name: name.into(),
+                input,
+            }],
+            stop_reason: StopReason::ToolUse,
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 10,
+                ..Usage::default()
+            },
+            model: "mock".into(),
         }
     }
 
@@ -87,11 +121,15 @@ impl LlmBackend for MockBackend {
         _max: u32,
     ) -> Result<CompletionResponse, LlmError> {
         self.requests.lock().unwrap().push(req.clone());
-        self.queue.lock().unwrap().pop_front().unwrap_or_else(|| {
-            Err(LlmError::Config(format!(
+        if let Some(r) = self.queue.lock().unwrap().pop_front() {
+            return r;
+        }
+        match &self.handler {
+            Some(f) => f(req),
+            None => Err(LlmError::Config(format!(
                 "mock backend {} has no queued response",
                 self.name
-            )))
-        })
+            ))),
+        }
     }
 }

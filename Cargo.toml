@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/tn-core", "crates/tn-store", "crates/tn-llm", "crates/tn-sim", "crates/tn"]
+members = ["crates/tn-core", "crates/tn-store", "crates/tn-llm", "crates/tn-world", "crates/tn-sim", "crates/tn"]
 
 [workspace.package]
 edition = "2024"
@@ -13,8 +13,10 @@ tn-core = { path = "crates/tn-core" }
 tn-store = { path = "crates/tn-store" }
 tn-llm = { path = "crates/tn-llm" }
 tn-sim = { path = "crates/tn-sim" }
+tn-world = { path = "crates/tn-world" }
 
 anyhow = "1"
+futures = "0.3"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive", "env"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

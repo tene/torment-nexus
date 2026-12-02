@@ -156,6 +156,10 @@ pub enum Intent {
         #[serde(default)]
         volume: Volume,
     },
+    /// Look around, or at one thing or person.
+    Look {
+        at: Option<EntityId>,
+    },
     /// Freeform action, ruled on by the resolver.
     Act {
         description: String,

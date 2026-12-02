@@ -1,0 +1,420 @@
+//! World files: the format for hand-built worlds (design §18) and the importer.
+//!
+//! A world file is TOML. Importing one creates a world and a `main` branch and
+//! writes one `StateChange` event that creates every location, exit, item and
+//! character, so hand-built and generated content are stored the same way. The
+//! parsed definition is kept with the world for the engine: rules, tone, minds,
+//! watchers.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use thiserror::Error;
+use tn_core::{
+    Branch, EntityId, EntityKind, EventDraft, EventKind, ExitTarget, Props, Source, StateOp,
+    Visibility, World, WorldDuration, WorldId, WorldState, WorldTime,
+};
+use tn_store::{Store, StoreError};
+
+#[derive(Debug, Error)]
+pub enum WorldError {
+    #[error("world file: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("world file: {0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("stored world definition: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorldFile {
+    pub world: WorldMeta,
+    #[serde(default, rename = "location")]
+    pub locations: Vec<LocationDef>,
+    #[serde(default, rename = "exit")]
+    pub exits: Vec<ExitDef>,
+    #[serde(default, rename = "item")]
+    pub items: Vec<ItemDef>,
+    #[serde(default, rename = "character")]
+    pub characters: Vec<CharacterDef>,
+    #[serde(default, rename = "watcher")]
+    pub watchers: Vec<WatcherDef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorldMeta {
+    pub name: String,
+    /// World time when the story starts, in seconds since the world epoch.
+    #[serde(default)]
+    pub start_secs: i64,
+    /// How the world works, given to the resolver and summarized for characters.
+    #[serde(default)]
+    pub rules: String,
+    /// The content profile (design §10.4): tone and explicit-content guidelines.
+    #[serde(default)]
+    pub tone: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocationDef {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub props: toml::Table,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExitDef {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    /// What the exit is called from `from`: "the trapdoor", "a narrow path".
+    pub name: String,
+    /// Compass direction or "up"/"down", shown with the name.
+    #[serde(default)]
+    pub direction: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Seconds to walk through.
+    #[serde(default = "default_travel")]
+    pub travel_secs: i64,
+    /// Also create the reverse exit, called this from `to`.
+    #[serde(default)]
+    pub back: Option<String>,
+    #[serde(default)]
+    pub back_direction: Option<String>,
+    /// For example `locked = true` and `key = "iron_key"`.
+    #[serde(default)]
+    pub props: toml::Table,
+}
+
+fn default_travel() -> i64 {
+    10
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemDef {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// The location, character or container that holds it.
+    #[serde(rename = "in")]
+    pub container: String,
+    /// For example `container = true`, `closed = true`, `locked = true`,
+    /// `key = "iron_key"`, `hidden = true`, `fixed = true`.
+    #[serde(default)]
+    pub props: toml::Table,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MindKind {
+    /// Its own agent loop with notes and memory (tier 2).
+    #[default]
+    Player,
+    /// A lighter mind on the `location` role (tier 1).
+    Npc,
+    /// Never acts on its own.
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CharacterDef {
+    pub id: String,
+    pub name: String,
+    /// What others see.
+    pub description: String,
+    /// Who they are and what they can do. Visible only to this character's mind.
+    #[serde(default)]
+    pub sheet: String,
+    /// What they want. Visible only to this character's mind.
+    #[serde(default)]
+    pub goals: String,
+    #[serde(rename = "in")]
+    pub location: String,
+    #[serde(default)]
+    pub mind: MindKind,
+    /// A model profile from torment.toml, overriding the role default.
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub props: toml::Table,
+}
+
+/// A structured condition over world state.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConditionDef {
+    pub entity: String,
+    /// True when the entity is inside this one, at any depth.
+    #[serde(default)]
+    pub within: Option<String>,
+    /// True when the entity's location is this one.
+    #[serde(default)]
+    pub at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatcherDef {
+    pub id: String,
+    pub description: String,
+    /// All must hold.
+    pub when: Vec<ConditionDef>,
+    /// Phase 1 supports `end_scenario`.
+    #[serde(default = "default_effect")]
+    pub effect: String,
+}
+
+fn default_effect() -> String {
+    "end_scenario".into()
+}
+
+fn to_json(t: &toml::Table) -> Props {
+    t.iter()
+        .map(|(k, v)| (k.clone(), serde_json::to_value(v).unwrap_or(Value::Null)))
+        .collect()
+}
+
+impl WorldFile {
+    pub fn parse(text: &str) -> Result<Self, WorldError> {
+        let wf: WorldFile = toml::from_str(text)?;
+        wf.validate()?;
+        Ok(wf)
+    }
+
+    pub fn start_time(&self) -> WorldTime {
+        WorldTime::EPOCH + WorldDuration::secs(self.world.start_secs)
+    }
+
+    pub fn character(&self, id: &EntityId) -> Option<&CharacterDef> {
+        self.characters.iter().find(|c| c.id == id.0)
+    }
+
+    /// Check ids are unique and every reference resolves.
+    pub fn validate(&self) -> Result<(), WorldError> {
+        let mut ids = BTreeSet::new();
+        let mut add = |id: &str| {
+            if id.is_empty() || !ids.insert(id.to_owned()) {
+                Err(WorldError::Invalid(format!("duplicate or empty id {id:?}")))
+            } else {
+                Ok(())
+            }
+        };
+        for l in &self.locations {
+            add(&l.id)?;
+        }
+        for e in &self.exits {
+            add(&e.id)?;
+            if e.back.is_some() {
+                add(&format!("{}_back", e.id))?;
+            }
+        }
+        for i in &self.items {
+            add(&i.id)?;
+        }
+        for c in &self.characters {
+            add(&c.id)?;
+        }
+        // Folding the ops checks every reference and containment.
+        let mut state = WorldState::new();
+        state.apply_all(&self.to_ops()).map_err(|(i, e)| {
+            WorldError::Invalid(format!(
+                "entity #{i}: {e} (items must be listed after their containers)"
+            ))
+        })?;
+        for w in &self.watchers {
+            for c in &w.when {
+                for r in [Some(&c.entity), c.within.as_ref(), c.at.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if state.get(&r.as_str().into()).is_none() {
+                        return Err(WorldError::Invalid(format!(
+                            "watcher {} names unknown entity {r}",
+                            w.id
+                        )));
+                    }
+                }
+            }
+            if w.effect != "end_scenario" {
+                return Err(WorldError::Invalid(format!(
+                    "watcher {}: unsupported effect {}",
+                    w.id, w.effect
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The ops that create this world, in dependency order.
+    pub fn to_ops(&self) -> Vec<StateOp> {
+        let mut ops = Vec::new();
+        for l in &self.locations {
+            let mut props = to_json(&l.props);
+            props.insert("description".into(), json!(l.description));
+            ops.push(StateOp::Create {
+                id: l.id.as_str().into(),
+                kind: EntityKind::Location,
+                name: l.name.clone(),
+                container: None,
+                props,
+            });
+        }
+        for e in &self.exits {
+            let mut exit = |id: String, from: &str, to: &str, name: &str, dir: &Option<String>| {
+                let mut props = to_json(&e.props);
+                props.insert("travel_secs".into(), json!(e.travel_secs));
+                if let Some(d) = dir {
+                    props.insert("direction".into(), json!(d));
+                }
+                if let Some(d) = &e.description {
+                    props.insert("description".into(), json!(d));
+                }
+                ops.push(StateOp::Create {
+                    id: id.as_str().into(),
+                    kind: EntityKind::Exit,
+                    name: name.to_owned(),
+                    container: None,
+                    props,
+                });
+                ops.push(StateOp::Link {
+                    exit: id.into(),
+                    from: from.into(),
+                    to: ExitTarget::Location { id: to.into() },
+                });
+            };
+            exit(e.id.clone(), &e.from, &e.to, &e.name, &e.direction);
+            if let Some(back) = &e.back {
+                exit(
+                    format!("{}_back", e.id),
+                    &e.to,
+                    &e.from,
+                    back,
+                    &e.back_direction,
+                );
+            }
+        }
+        for c in &self.characters {
+            let mut props = to_json(&c.props);
+            props.insert("description".into(), json!(c.description));
+            props.insert("sheet".into(), json!(c.sheet));
+            props.insert("goals".into(), json!(c.goals));
+            ops.push(StateOp::Create {
+                id: c.id.as_str().into(),
+                kind: EntityKind::Character,
+                name: c.name.clone(),
+                container: Some(c.location.as_str().into()),
+                props,
+            });
+        }
+        for i in &self.items {
+            let mut props = to_json(&i.props);
+            props.insert("description".into(), json!(i.description));
+            ops.push(StateOp::Create {
+                id: i.id.as_str().into(),
+                kind: EntityKind::Item,
+                name: i.name.clone(),
+                container: Some(i.container.as_str().into()),
+                props,
+            });
+        }
+        ops
+    }
+}
+
+/// Create a world and its `main` branch from a world file.
+pub async fn import(store: &Store, wf: &WorldFile) -> Result<(World, Branch), WorldError> {
+    wf.validate()?;
+    let world = store.create_world(&wf.world.name).await?;
+    store
+        .set_world_definition(world.id, &serde_json::to_string(wf)?)
+        .await?;
+    let branch = store.create_branch(world.id, "main").await?;
+    store
+        .append(
+            branch.id,
+            EventDraft::new(
+                wf.start_time(),
+                EventKind::StateChange(wf.to_ops()),
+                Visibility::System,
+            )
+            .source(Source::Import),
+            vec![],
+        )
+        .await?;
+    Ok((world, branch))
+}
+
+/// The definition stored with a world at import.
+pub async fn load_definition(store: &Store, world: WorldId) -> Result<WorldFile, WorldError> {
+    let json = store
+        .world_definition(world)
+        .await?
+        .ok_or_else(|| WorldError::Invalid(format!("world {world} has no stored definition")))?;
+    Ok(serde_json::from_str(&json)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AMULET: &str = include_str!("../../../worlds/amulet.toml");
+
+    #[test]
+    fn amulet_world_parses_and_validates() {
+        let wf = WorldFile::parse(AMULET).unwrap();
+        let mut state = WorldState::new();
+        state.apply_all(&wf.to_ops()).unwrap();
+        assert_eq!(
+            state.location_of(&"amulet".into()),
+            Some(&EntityId::from("cellar"))
+        );
+        assert!(wf.characters.iter().any(|c| c.mind == MindKind::Npc));
+        assert_eq!(wf.watchers.len(), 1);
+    }
+
+    #[test]
+    fn rejects_dangling_references() {
+        let bad = r#"
+            [world]
+            name = "bad"
+            [[location]]
+            id = "a"
+            name = "A"
+            description = "."
+            [[item]]
+            id = "x"
+            name = "X"
+            description = "."
+            in = "nowhere"
+        "#;
+        assert!(matches!(WorldFile::parse(bad), Err(WorldError::Invalid(_))));
+    }
+
+    #[tokio::test]
+    async fn import_writes_state_and_definition() {
+        let store = Store::open_in_memory().await.unwrap();
+        let wf = WorldFile::parse(AMULET).unwrap();
+        let (world, branch) = import(&store, &wf).await.unwrap();
+        let (_, state) = store.head_state(branch.id).await.unwrap();
+        assert!(state.get(&"tower".into()).is_some());
+        assert_eq!(
+            state.get(&"trapdoor_back".into()).unwrap().target,
+            Some(ExitTarget::Location {
+                id: "tavern".into()
+            })
+        );
+        assert_eq!(load_definition(&store, world.id).await.unwrap(), wf);
+    }
+}

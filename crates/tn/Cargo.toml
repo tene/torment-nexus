@@ -1,6 +1,6 @@
 [package]
 name = "tn"
-description = "The Torment Nexus command line: config checks, test calls, budgets, call log"
+description = "The Torment Nexus command line"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
@@ -16,7 +16,9 @@ serde.workspace = true
 serde_json.workspace = true
 tn-core.workspace = true
 tn-llm.workspace = true
+tn-sim.workspace = true
 tn-store.workspace = true
+tn-world.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true

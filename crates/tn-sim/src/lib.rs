@@ -1,6 +1,13 @@
-//! The simulation (design §5, §7, §8). Phase 0 holds only the mind interface and a
-//! scripted mind for tests; the scheduler, resolver and LLM minds arrive in phase 1.
+//! The simulation (design §5, §7, §8): minds propose intents, the resolver rules
+//! on them, perception rules decide who learns what, and the engine runs the
+//! world clock.
 
+pub mod describe;
+pub mod engine;
 pub mod mind;
+pub mod perceive;
+pub mod resolver;
 
-pub use mind::{Mind, ScriptedMind, SimError, TurnContext};
+pub use engine::{Engine, EngineConfig, StopReason, llm_minds};
+pub use mind::{LlmMind, Mind, MindConfig, ScriptedMind, SimError, TurnContext, TurnOutput};
+pub use resolver::Resolver;
