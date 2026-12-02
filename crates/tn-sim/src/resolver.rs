@@ -144,7 +144,9 @@ fn fast_path(state: &mut WorldState, actor: &EntityId, intent: &Intent) -> Fast 
                         look_at(state, actor, &id),
                         format!("{who} looks at {}", name_of(state, &id)),
                     ),
-                    None => return fail(format!("You don't see \"{r}\" here.")),
+                    // Scenery from a description, or something not modelled as an
+                    // entity: the referee describes it.
+                    None => return Fast::NeedsRuling,
                 },
             };
             Fast::Done(
@@ -181,10 +183,12 @@ fn fast_path(state: &mut WorldState, actor: &EntityId, intent: &Intent) -> Fast 
             let Some(ExitTarget::Location { id: dest }) = e.target.clone() else {
                 return fail(format!("{} leads nowhere you can go yet.", e.name));
             };
+            // The traveller is on the way (inside the exit) until the engine
+            // brings them in when the journey ends.
             let before = state.clone();
             let ops = vec![StateOp::MoveTo {
                 entity: actor.clone(),
-                container: dest.clone(),
+                container: id.clone(),
             }];
             if state.apply_all(&ops).is_err() {
                 return fail("You can't go that way.".into());
@@ -195,14 +199,18 @@ fn fast_path(state: &mut WorldState, actor: &EntityId, intent: &Intent) -> Fast 
                 .and_then(Value::as_i64)
                 .unwrap_or(10)
                 .max(1);
-            let summary = format!("{who} goes by {} to {}", e.name, name_of(state, &dest));
+            let summary = format!(
+                "{who} sets off by {} toward {}",
+                e.name,
+                name_of(state, &dest)
+            );
             Fast::Done(
                 vec![Effect {
                     actor: actor.clone(),
                     ops,
                     kind: outcome_kind(summary, "", None, WorldDuration::secs(secs)),
                     visibility: Visibility::Perceivable,
-                    perceptions: perceive::movement(&before, state, actor, &e.name),
+                    perceptions: perceive::departure(&before, actor, &e.name),
                     call: None,
                 }],
                 WorldDuration::secs(secs),
@@ -440,7 +448,7 @@ fn resolve_tool() -> ToolDef {
 /// models with weak tool use.
 fn parse_ruling(resp: &tn_llm::CompletionResponse) -> Result<Ruling, String> {
     if let Some((_, _, input)) = resp.tool_uses().find(|(_, n, _)| *n == "resolve") {
-        return serde_json::from_value(input.clone())
+        return serde_json::from_value(unstring(input.clone()))
             .map_err(|e| format!("resolve arguments: {e}"));
     }
     let text = resp.text();
@@ -449,6 +457,26 @@ fn parse_ruling(resp: &tn_llm::CompletionResponse) -> Result<Ruling, String> {
     };
     serde_json::from_str(&text[a..=b])
         .map_err(|e| format!("no resolve tool call, and the text is not a ruling: {e}"))
+}
+
+/// Some models send nested arrays or objects as JSON-encoded strings. Decode any
+/// string that parses as an array or object, recursively.
+fn unstring(v: Value) -> Value {
+    match v {
+        Value::String(s) => {
+            let t = s.trim();
+            if ((t.starts_with('[') && t.ends_with(']'))
+                || (t.starts_with('{') && t.ends_with('}')))
+                && let Ok(inner) = serde_json::from_str::<Value>(t)
+            {
+                return unstring(inner);
+            }
+            Value::String(s)
+        }
+        Value::Array(a) => Value::Array(a.into_iter().map(unstring).collect()),
+        Value::Object(o) => Value::Object(o.into_iter().map(|(k, v)| (k, unstring(v))).collect()),
+        other => other,
+    }
 }
 
 pub struct Resolver {
@@ -511,6 +539,7 @@ impl Resolver {
         now: WorldTime,
         intents: &[Submitted],
         recent: &[String],
+        lore: &[String],
     ) -> Result<Resolution, SimError> {
         let mut work = state.clone();
         let mut res = Resolution::default();
@@ -525,7 +554,7 @@ impl Resolver {
             }
         }
         if !pending.is_empty() {
-            self.rule(&mut work, loc, now, &pending, recent, &mut res)
+            self.rule(&mut work, loc, now, &pending, recent, lore, &mut res)
                 .await?;
         }
         Ok(res)
@@ -550,10 +579,14 @@ impl Resolver {
                     .map(|d| format!(": {d}"))
                     .unwrap_or_default()
             ),
+            Intent::Look { at: Some(at) } => format!(
+                "{who} looks closely at \"{at}\" (not a listed thing: describe what they see, from the place's description; change nothing)"
+            ),
             other => format!("{who}: {other:?}"),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn rule(
         &self,
         work: &mut WorldState,
@@ -561,6 +594,7 @@ impl Resolver {
         now: WorldTime,
         pending: &[Submitted],
         recent: &[String],
+        lore: &[String],
         res: &mut Resolution,
     ) -> Result<(), SimError> {
         let mut actors = String::new();
@@ -597,15 +631,24 @@ impl Resolver {
              - Failure and partial success are normal. Prefer outcomes that keep the story moving (\"yes, but\" or \"no, and\").\n\
              - Attempts listed together happen at the same moment; rule them together.\n\
              - Change the world only through state_changes, using ids that exist. Opening a container: set_prop closed=false. Unlocking: set_prop locked=false. Revealing something hidden: set_prop hidden=null. Picking something up: move_to the character.\n\
-             - Do not invent major new places or people.\n\
+             - Do not invent major new places or people. Stay consistent with the established facts and recent events; do not contradict them.\n\
+             - actor_text is addressed to the actor in the second person (\"You...\"). public_text is plain third person about the actor. observers text is addressed to that observer in the second person.\n\
+             - Describe only what each person can perceive. Never decide how anyone other than the actor feels, reacts, speaks or what they do: each character decides that on their own turn.\n\
+             - Describe only the actor's own action and its immediate result, and only within duration_seconds. Don't skip ahead in time or narrate what happens afterwards.\n\
+             - Don't put words in anyone's mouth. If an attempt includes speech, the speech is heard as written.\n\
              Call the resolve tool exactly once.",
             self.rules.trim(),
             self.tone.trim()
         );
         let user = format!(
             "Time: {now}\n\nThe location, as it truly is (including things nobody has noticed):\n{}\n\
-             Characters attempting actions:\n{actors}\nRecent events here:\n{}\n\nAttempts:\n{}",
+             Characters attempting actions:\n{actors}\nEstablished facts about this place:\n{}\n\nRecent events here:\n{}\n\nAttempts:\n{}",
             truth_at(work, loc),
+            if lore.is_empty() {
+                "(none)".into()
+            } else {
+                lore.join("\n")
+            },
             if recent.is_empty() {
                 "(none)".into()
             } else {
@@ -786,10 +829,18 @@ mod tests {
         );
         assert_eq!(d, WorldDuration::secs(10));
         assert_eq!(e[0].ops.len(), 1);
+        // On the way: inside the exit, still counted at the square, not yet in the tavern.
         assert_eq!(
-            s.location_of(&"mara".into()),
-            Some(&EntityId::from("tavern"))
+            s.get(&"mara".into()).unwrap().container,
+            Some("square_tavern".into())
         );
+        assert!(perceive::bystanders(&s, &"wren".into()).is_empty());
+        // The engine brings her in when the journey ends.
+        s.apply(&StateOp::MoveTo {
+            entity: "mara".into(),
+            container: "tavern".into(),
+        })
+        .unwrap();
 
         // The chest is fixed; the amulet is inside a closed chest.
         let (e, _) = run(
@@ -800,6 +851,11 @@ mod tests {
             },
         );
         assert!(e[0].ops.len() == 1);
+        s.apply(&StateOp::MoveTo {
+            entity: "mara".into(),
+            container: "cellar".into(),
+        })
+        .unwrap();
         let (e, _) = run(
             &mut s,
             "mara",
@@ -910,6 +966,27 @@ mod tests {
             },
         );
         assert!(e[0].perceptions[0].text.contains("locked"));
+    }
+
+    #[test]
+    fn accepts_outcomes_sent_as_a_json_string() {
+        let resp = tn_llm::mock::MockBackend::tool_call(
+            "resolve",
+            json!({"outcomes": "[{\"actor\": \"mara\", \"result\": \"success\", \"actor_text\": \"Yes.\", \"public_text\": \"\", \"duration_seconds\": 5}]"}),
+        );
+        assert_eq!(parse_ruling(&resp).unwrap().outcomes[0].actor, "mara");
+    }
+
+    #[test]
+    fn looking_at_scenery_goes_to_the_referee() {
+        let mut s = world();
+        let i = Intent::Look {
+            at: Some("the dry stone well".into()),
+        };
+        assert!(matches!(
+            fast_path(&mut s, &"mara".into(), &i),
+            Fast::NeedsRuling
+        ));
     }
 
     #[test]

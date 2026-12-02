@@ -179,7 +179,7 @@ pub fn mind_tools(private: bool) -> Vec<ToolDef> {
             &["query"],
         ));
     }
-    out.push(tool("say", "Speak aloud. Everyone present hears normal speech; a whisper reaches only the person you whisper to (others see you whisper); a shout carries to nearby places.", json!({"text": s("Exactly what you say."), "to": s("Who you address, by id or name. Optional."), "volume": {"type": "string", "enum": ["whisper", "normal", "shout"]}}), &["text"]));
+    out.push(tool("say", "Speak aloud. Everyone present hears normal speech; a whisper reaches only the person you whisper to (others see you whisper); a shout carries to nearby places. Also use this for questions to people here.", json!({"text": s("Only the words spoken: no quotation marks, no stage directions or descriptions of how you say it."), "to": s("Who you address, by id or name. Optional."), "volume": {"type": "string", "enum": ["whisper", "normal", "shout"]}}), &["text"]));
     out.push(tool(
         "look",
         "Look around, or closely at one thing or person.",
@@ -213,8 +213,8 @@ pub fn mind_tools(private: bool) -> Vec<ToolDef> {
     out.push(tool("use", "Use something you carry or something here, optionally on something else.", json!({"item": s("Id or name."), "target": s("Optional target, id or name."), "how": s("What you do with it.")}), &["item"]));
     out.push(tool(
         "act",
-        "Attempt anything else, described in plain words. The world decides whether it works.",
-        json!({"description": s("What you attempt, in one or two sentences.")}),
+        "Attempt any other physical action. The world decides whether it works. Not for speaking: use say for anything you say aloud.",
+        json!({"description": s("The action, plainly and briefly, e.g. \"pull the iron ring on the trapdoor\". Only what you do, not its outcome or how others react.")}),
         &["description"],
     ));
     out.push(tool(
@@ -234,6 +234,35 @@ fn arg<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+/// Strip stage directions and wrapping quotes models add around speech:
+/// `(quietly) "Hello."` becomes `Hello.`.
+pub fn clean_speech(text: &str) -> Option<String> {
+    let mut t = text.trim();
+    loop {
+        let before = t;
+        if t.starts_with('(')
+            && let Some(end) = t.find(')')
+        {
+            t = t[end + 1..].trim_start();
+        }
+        if t.ends_with(')')
+            && let Some(start) = t.rfind('(')
+            && start > 0
+        {
+            t = t[..start].trim_end();
+        }
+        for (open, close) in [('"', '"'), ('\u{201c}', '\u{201d}'), ('\'', '\'')] {
+            if t.len() >= 2 && t.starts_with(open) && t.ends_with(close) {
+                t = t[open.len_utf8()..t.len() - close.len_utf8()].trim();
+            }
+        }
+        if t == before {
+            break;
+        }
+    }
+    (!t.is_empty()).then(|| t.to_owned())
+}
+
 /// Turn a world-tool call into an intent. `Err` is a message for the model.
 pub fn intent_from_tool(name: &str, input: &Value) -> Result<Intent, String> {
     let need = |k: &str| {
@@ -243,7 +272,8 @@ pub fn intent_from_tool(name: &str, input: &Value) -> Result<Intent, String> {
     };
     Ok(match name {
         "say" => Intent::Say {
-            text: arg(input, "text").ok_or("say needs \"text\"")?.to_owned(),
+            text: clean_speech(arg(input, "text").ok_or("say needs \"text\"")?)
+                .ok_or("say needs some words to say")?,
             to: arg(input, "to").map(EntityId::from),
             volume: match arg(input, "volume") {
                 Some("whisper") => Volume::Whisper,
@@ -323,7 +353,9 @@ impl LlmMind {
              Each turn, do exactly one thing in the world with one tool call (say, look, move, take, drop, give, use, act or wait). \
              {private}Refer to people, things and ways out by the ids in square brackets. \
              Actions take time; others act meanwhile. Things you attempt may fail. \
-             Lines in [brackets] marked as from outside the story are not your character's own thoughts; you may ignore them.",
+             Lines in [brackets] marked as from outside the story are not your character's own thoughts; you may ignore them.\n\
+             When you think, think as {name}: first person, brief, about what {name} wants and will do next. You are not the author: \
+             don't narrate the scene or decide what other people do.",
             name = me.name,
             id = me.id,
             desc = field("description"),
@@ -517,6 +549,23 @@ impl Mind for LlmMind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_is_cleaned() {
+        assert_eq!(
+            clean_speech("\"\"Nothing off, Tobin.\"\"").as_deref(),
+            Some("Nothing off, Tobin.")
+        );
+        assert_eq!(
+            clean_speech("(keeps his voice low, near the bar) \"You got an ear?\"").as_deref(),
+            Some("You got an ear?")
+        );
+        assert_eq!(
+            clean_speech("Don't (ahem) go.").as_deref(),
+            Some("Don't (ahem) go.")
+        );
+        assert_eq!(clean_speech("\"\"").as_deref(), None);
+    }
     use tn_core::*;
     use tn_store::Store;
 

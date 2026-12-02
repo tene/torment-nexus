@@ -277,6 +277,12 @@ impl Engine {
             .map(|(k, _)| k.clone())
             .collect();
 
+        // Travellers whose journey ends now arrive before deciding anything.
+        for who in &due {
+            self.arrive(who).await?;
+        }
+        let (_, state) = self.store.head_state(self.branch).await?;
+
         // Everyone due decides at once, each from their own perspective.
         let turns = join_all(due.iter().map(|who| {
             let mind = self.minds[who].clone();
@@ -361,6 +367,70 @@ impl Engine {
         Ok(None)
     }
 
+    /// If `who` is on the way through an exit, bring them to its far end.
+    async fn arrive(&self, who: &EntityId) -> Result<(), SimError> {
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let Some(exit) = state
+            .get(who)
+            .and_then(|e| e.container.as_ref())
+            .and_then(|c| state.get(c))
+            .filter(|c| c.kind == EntityKind::Exit)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let Some(tn_core::ExitTarget::Location { id: dest }) = exit.target.clone() else {
+            return Ok(());
+        };
+        let from = exit
+            .container
+            .as_ref()
+            .map(|c| name_of(&state, c))
+            .unwrap_or_default();
+        let ops = vec![tn_core::StateOp::MoveTo {
+            entity: who.clone(),
+            container: dest.clone(),
+        }];
+        self.write(
+            EventDraft::new(
+                self.now,
+                EventKind::StateChange(ops.clone()),
+                Visibility::System,
+            )
+            .at(dest.clone())
+            .by(who.clone()),
+            vec![],
+        )
+        .await?;
+        let mut after = state.clone();
+        after.apply_all(&ops).map_err(|(_, e)| SimError::Mind {
+            character: who.clone(),
+            message: e.to_string(),
+        })?;
+        let summary = format!(
+            "{} arrives at {} from {from}",
+            name_of(&after, who),
+            name_of(&after, &dest)
+        );
+        self.write(
+            EventDraft::new(
+                self.now,
+                EventKind::Outcome {
+                    summary,
+                    public_text: String::new(),
+                    hidden_truth: None,
+                    duration: None,
+                },
+                Visibility::Perceivable,
+            )
+            .at(dest)
+            .by(who.clone()),
+            crate::perceive::arrival(&after, who, &from),
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn write_turn(
         &self,
         who: &EntityId,
@@ -423,9 +493,28 @@ impl Engine {
             .rev()
             .collect();
 
+        let lore: Vec<String> = self
+            .store
+            .events(
+                self.branch,
+                &EventQuery {
+                    location: Some(loc.clone()),
+                    kind_tag: Some("lore_fact".into()),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                EventKind::LoreFact(f) => Some(f.text),
+                _ => None,
+            })
+            .collect();
+        let lore = &lore[lore.len().saturating_sub(30)..];
+
         let res = self
             .resolver
-            .resolve(&state, loc, self.now, &intents, &recent)
+            .resolve(&state, loc, self.now, &intents, &recent, lore)
             .await?;
         let acting: Vec<&EntityId> = intents.iter().map(|s| &s.actor).collect();
         for effect in res.effects {
@@ -495,6 +584,14 @@ impl Engine {
     fn wake(&mut self, perceptions: &[PerceptionDraft], acting: &[&EntityId], state: &WorldState) {
         for p in perceptions {
             if acting.contains(&&p.observer) {
+                continue;
+            }
+            let travelling = state
+                .get(&p.observer)
+                .and_then(|e| e.container.as_ref())
+                .and_then(|c| state.get(c))
+                .is_some_and(|c| c.kind == EntityKind::Exit);
+            if travelling {
                 continue;
             }
             let Some(busy) = self.busy.get(&p.observer).copied() else {

@@ -149,20 +149,10 @@ pub fn outcome(
     out
 }
 
-/// A character walks through an exit. `before` and `after` are the states around
-/// the move. Those left behind see them go, those at the destination see them
-/// arrive, and the mover sees the new place.
-pub fn movement(
-    before: &WorldState,
-    after: &WorldState,
-    mover: &EntityId,
-    exit_name: &str,
-) -> Vec<PerceptionDraft> {
-    let who = name_of(after, mover);
-    let from = before
-        .location_of(mover)
-        .map(|l| name_of(before, l))
-        .unwrap_or_default();
+/// A character sets off through an exit: those left behind see them go, and the
+/// traveller knows they are on their way. `before` is the state before they left.
+pub fn departure(before: &WorldState, mover: &EntityId, exit_name: &str) -> Vec<PerceptionDraft> {
+    let who = name_of(before, mover);
     let mut out = Vec::new();
     for b in bystanders(before, mover) {
         out.push(draft(
@@ -172,6 +162,21 @@ pub fn movement(
             format!("{who} leaves by {exit_name}."),
         ));
     }
+    out.push(draft(
+        mover,
+        Sense::Proprioception,
+        Fidelity::Full,
+        format!("You set off by {exit_name}."),
+    ));
+    out
+}
+
+/// A traveller reaches the end of an exit. `after` is the state once they have
+/// arrived; `from` is where they came from. Those present see them arrive, and the
+/// traveller sees the new place.
+pub fn arrival(after: &WorldState, mover: &EntityId, from: &str) -> Vec<PerceptionDraft> {
+    let who = name_of(after, mover);
+    let mut out = Vec::new();
     for b in bystanders(after, mover) {
         out.push(draft(
             &b,
@@ -184,10 +189,7 @@ pub fn movement(
         mover,
         Sense::Sight,
         Fidelity::Full,
-        format!(
-            "You go by {exit_name} and arrive.\n{}",
-            look_around(after, mover)
-        ),
+        format!("You arrive.\n{}", look_around(after, mover)),
     ));
     out
 }
@@ -258,6 +260,9 @@ mod tests {
     #[test]
     fn movement_perceptions() {
         let before = world();
+        let ps = departure(&before, &"mara".into(), "the tavern door");
+        assert_eq!(texts(&ps, "wren"), ["Mara Venn leaves by the tavern door."]);
+        assert!(texts(&ps, "tobin").is_empty());
         let mut after = before.clone();
         after
             .apply(&StateOp::MoveTo {
@@ -265,8 +270,7 @@ mod tests {
                 container: "tavern".into(),
             })
             .unwrap();
-        let ps = movement(&before, &after, &"mara".into(), "the tavern door");
-        assert_eq!(texts(&ps, "wren"), ["Mara Venn leaves by the tavern door."]);
+        let ps = arrival(&after, &"mara".into(), "Village Square");
         assert_eq!(
             texts(&ps, "tobin"),
             ["Mara Venn arrives from Village Square."]
