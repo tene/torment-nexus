@@ -516,7 +516,22 @@ impl Engine {
             .resolver
             .resolve(&state, loc, self.now, &intents, &recent, lore)
             .await?;
-        let acting: Vec<&EntityId> = intents.iter().map(|s| &s.actor).collect();
+        // Busy times first, so a perception below can still interrupt someone who
+        // chose to wait this beat.
+        for (s, _) in group {
+            let d = res
+                .durations
+                .get(&s.actor)
+                .copied()
+                .unwrap_or(WorldDuration::minutes(1));
+            self.busy
+                .insert(s.actor.clone(), self.now + d.max(WorldDuration::secs(1)));
+        }
+        let acting: Vec<&EntityId> = intents
+            .iter()
+            .filter(|s| !matches!(s.intent, tn_core::Intent::Wait { .. }))
+            .map(|s| &s.actor)
+            .collect();
         for effect in res.effects {
             let caused = cause.get(&effect.actor).copied();
             let mut effect = effect;
@@ -567,15 +582,6 @@ impl Engine {
                 vec![],
             )
             .await?;
-        }
-        for (s, _) in group {
-            let d = res
-                .durations
-                .get(&s.actor)
-                .copied()
-                .unwrap_or(WorldDuration::minutes(1));
-            self.busy
-                .insert(s.actor.clone(), self.now + d.max(WorldDuration::secs(1)));
         }
         Ok(())
     }

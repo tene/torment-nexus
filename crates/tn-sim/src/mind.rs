@@ -317,6 +317,16 @@ pub fn intent_from_tool(name: &str, input: &Value) -> Result<Intent, String> {
     })
 }
 
+/// "morning", "afternoon" and so on, so minds don't greet the dawn with "evening".
+pub fn part_of_day(t: WorldTime) -> &'static str {
+    match (t.0.rem_euclid(86_400_000)) / 3_600_000 {
+        5..=11 => "morning",
+        12..=16 => "afternoon",
+        17..=20 => "evening",
+        _ => "night",
+    }
+}
+
 /// A mind driven by a model through the gateway.
 pub struct LlmMind {
     gateway: Arc<Gateway>,
@@ -355,7 +365,7 @@ impl LlmMind {
              Actions take time; others act meanwhile. Things you attempt may fail. \
              Lines in [brackets] marked as from outside the story are not your character's own thoughts; you may ignore them.\n\
              When you think, think as {name}: first person, brief, about what {name} wants and will do next. You are not the author: \
-             don't narrate the scene or decide what other people do.",
+             don't narrate the scene or decide what other people do. What you have already seen is in your memory; don't look at the same thing again unless something has changed.",
             name = me.name,
             id = me.id,
             desc = field("description"),
@@ -440,7 +450,7 @@ impl Mind for LlmMind {
             .map(|i| format!("{} [{}]", i.name, i.id))
             .collect();
         let user = format!(
-            "What you remember, oldest first:\n{}\n\nYou are carrying: {}.\n\nIt is now {}. What do you do next?",
+            "What you remember, oldest first:\n{}\n\nYou are carrying: {}.\n\nIt is now {} ({}). What do you do next?",
             if transcript.is_empty() {
                 "(nothing yet)".into()
             } else {
@@ -451,7 +461,8 @@ impl Mind for LlmMind {
             } else {
                 inventory.join(", ")
             },
-            turn.now
+            turn.now,
+            part_of_day(turn.now)
         );
         let mut req = CompletionRequest::new()
             .system_cached(system)

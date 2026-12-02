@@ -479,6 +479,49 @@ fn unstring(v: Value) -> Value {
     }
 }
 
+/// Models sometimes name things ("The Crooked Lantern") where an id belongs.
+/// Replace a reference field's value with the id of the one entity that has that
+/// name, when it is not already an id.
+fn names_to_ids(mut v: Value, state: &WorldState) -> Value {
+    const REFS: &[&str] = &[
+        "entity",
+        "container",
+        "item",
+        "character",
+        "exit",
+        "from",
+        "to",
+    ];
+    if let Value::Object(o) = &mut v {
+        for key in REFS {
+            let Some(Value::String(r)) = o.get(*key) else {
+                continue;
+            };
+            if state.get(&EntityId::from(r.as_str())).is_some() {
+                continue;
+            }
+            let norm = |s: &str| {
+                let s = s.trim().trim_matches(['[', ']']).to_lowercase();
+                ["the ", "a ", "an "]
+                    .iter()
+                    .find_map(|a| s.strip_prefix(a).map(str::to_owned))
+                    .unwrap_or(s)
+            };
+            let want = norm(r);
+            let hits: Vec<&EntityId> = state
+                .entities
+                .values()
+                .filter(|e| norm(&e.name) == want)
+                .map(|e| &e.id)
+                .collect();
+            if let [one] = hits.as_slice() {
+                o.insert((*key).to_owned(), Value::String(one.as_str().to_owned()));
+            }
+        }
+    }
+    v
+}
+
 pub struct Resolver {
     gateway: Arc<Gateway>,
     rules: String,
@@ -560,7 +603,8 @@ impl Resolver {
         Ok(res)
     }
 
-    fn describe_intent(state: &WorldState, s: &Submitted) -> String {
+    /// How an attempt reads in the log, or (for the referee) with guidance.
+    fn describe_intent(state: &WorldState, s: &Submitted, for_referee: bool) -> String {
         let who = format!("{} [{}]", name_of(state, &s.actor), s.actor);
         match &s.intent {
             Intent::Act { description } => format!("{who} tries to: {description}"),
@@ -579,9 +623,10 @@ impl Resolver {
                     .map(|d| format!(": {d}"))
                     .unwrap_or_default()
             ),
-            Intent::Look { at: Some(at) } => format!(
+            Intent::Look { at: Some(at) } if for_referee => format!(
                 "{who} looks closely at \"{at}\" (not a listed thing: describe what they see, from the place's description; change nothing)"
             ),
+            Intent::Look { at: Some(at) } => format!("{who} looks closely at {at}"),
             other => format!("{who}: {other:?}"),
         }
     }
@@ -621,7 +666,7 @@ impl Resolver {
         let attempts: Vec<String> = pending
             .iter()
             .enumerate()
-            .map(|(i, s)| format!("{}. {}", i + 1, Self::describe_intent(work, s)))
+            .map(|(i, s)| format!("{}. {}", i + 1, Self::describe_intent(work, s, true)))
             .collect();
         let system = format!(
             "You are the referee of a shared story world. Characters say what they attempt; you decide what actually happens.\n\n\
@@ -635,7 +680,8 @@ impl Resolver {
              - actor_text is addressed to the actor in the second person (\"You...\"). public_text is plain third person about the actor. observers text is addressed to that observer in the second person.\n\
              - Describe only what each person can perceive. Never decide how anyone other than the actor feels, reacts, speaks or what they do: each character decides that on their own turn.\n\
              - Describe only the actor's own action and its immediate result, and only within duration_seconds. Don't skip ahead in time or narrate what happens afterwards.\n\
-             - Don't put words in anyone's mouth. If an attempt includes speech, the speech is heard as written.\n\
+             - Never write dialogue: no quoted speech in actor_text, public_text or observers. People speak only through their own say actions.\n\
+             - The location listing is complete: nobody else is present and no other portable objects are there unless listed. Don't invent people, drinks, tools or other objects; you may describe fixed scenery from the place's description.\n\
              Call the resolve tool exactly once.",
             self.rules.trim(),
             self.tone.trim()
@@ -662,7 +708,8 @@ impl Resolver {
             .tool(resolve_tool())
             .max_tokens(3000);
 
-        for attempt in 0..2 {
+        const ATTEMPTS: usize = 3;
+        for attempt in 0..ATTEMPTS {
             let out = self.gateway.complete(&self.ctx, &req).await?;
             let call = Some(LlmCallId(out.id));
             let problem = match parse_ruling(&out.response) {
@@ -688,7 +735,7 @@ impl Resolver {
                 },
             };
             tracing::warn!(attempt, %problem, "resolver output rejected");
-            if attempt == 0 {
+            if attempt + 1 < ATTEMPTS {
                 req.messages
                     .push(Message::assistant(out.response.content.clone()));
                 let tool_id = out
@@ -741,7 +788,8 @@ impl Resolver {
                 .state_changes
                 .iter()
                 .map(|v| {
-                    serde_json::from_value(v.clone()).map_err(|e| format!("state change {v}: {e}"))
+                    serde_json::from_value(names_to_ids(v.clone(), &next))
+                        .map_err(|e| format!("state change {v}: {e}"))
                 })
                 .collect::<Result<_, _>>()?;
             let before = next.clone();
@@ -757,7 +805,7 @@ impl Resolver {
             let d = WorldDuration::secs(o.duration_seconds.clamp(1, 4 * 3600));
             let summary = format!(
                 "{} ({}): {}",
-                Self::describe_intent(&before, s),
+                Self::describe_intent(&before, s, false),
                 o.result,
                 o.actor_text
             );
@@ -987,6 +1035,23 @@ mod tests {
             fast_path(&mut s, &"mara".into(), &i),
             Fast::NeedsRuling
         ));
+    }
+
+    #[test]
+    fn names_in_state_changes_become_ids() {
+        let s = world();
+        let v = names_to_ids(
+            json!({"op": "move_to", "entity": "the lantern", "container": "The Crooked Lantern"}),
+            &s,
+        );
+        // "lantern" is not a name; "The Crooked Lantern" is the tavern.
+        assert_eq!(v["container"], "tavern");
+        assert_eq!(v["entity"], "the lantern");
+        let v = names_to_ids(
+            json!({"op": "set_prop", "entity": "an iron-bound chest", "key": "closed", "value": false}),
+            &s,
+        );
+        assert_eq!(v["entity"], "chest");
     }
 
     #[test]
