@@ -305,7 +305,8 @@ async fn main() -> Result<()> {
                 wf.world.rules.clone(),
                 wf.world.tone.clone(),
                 ctx,
-            );
+            )
+            .with_improvise(wf.world.improvise);
             let config = tn_sim::EngineConfig {
                 run_id: run.clone(),
                 max_beats,

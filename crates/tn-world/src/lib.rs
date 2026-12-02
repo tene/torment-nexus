@@ -58,6 +58,24 @@ pub struct WorldMeta {
     /// The content profile (design §10.4): tone and explicit-content guidelines.
     #[serde(default)]
     pub tone: String,
+    /// Whether the referee may add objects the world file doesn't list.
+    #[serde(default)]
+    pub improvise: Improvise,
+}
+
+/// How freely the referee may bring things into existence when a character
+/// reaches for them or the narration introduces them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Improvise {
+    /// Only what the world file and earlier events created.
+    Strict,
+    /// Everyday objects that plausibly belong (a mug in a tavern). Nothing
+    /// valuable, rare or important to anyone's goals.
+    #[default]
+    Mundane,
+    /// Anything plausible for the place, including people's belongings.
+    Free,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

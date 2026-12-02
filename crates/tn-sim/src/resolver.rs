@@ -19,9 +19,11 @@ use tn_llm::{CallContext, CompletionRequest, ContentBlock, Gateway, Message, Too
 
 use crate::SimError;
 use crate::describe::{
-    description, find, is_fixed, is_open_container, location_of, look_around, look_at, name_of,
+    description, exists_at, find, is_fixed, is_open_container, location_of, look_around, look_at,
+    name_of,
 };
 use crate::perceive;
+pub use tn_world::Improvise;
 
 /// One intent submitted in a beat.
 #[derive(Clone, Debug)]
@@ -90,7 +92,17 @@ fn speech_duration(text: &str) -> WorldDuration {
 }
 
 /// Resolve an unambiguous intent against `state`, updating it.
+#[cfg(test)]
 fn fast_path(state: &mut WorldState, actor: &EntityId, intent: &Intent) -> Fast {
+    fast_path_with(state, actor, intent, Improvise::Mundane)
+}
+
+fn fast_path_with(
+    state: &mut WorldState,
+    actor: &EntityId,
+    intent: &Intent,
+    improvise: Improvise,
+) -> Fast {
     let who = name_of(state, actor);
     let fail = |text: String| {
         Fast::Done(
@@ -146,6 +158,9 @@ fn fast_path(state: &mut WorldState, actor: &EntityId, intent: &Intent) -> Fast 
                     ),
                     // Scenery from a description, or something not modelled as an
                     // entity: the referee describes it.
+                    None if improvise == Improvise::Strict => {
+                        return fail(format!("You don't see \"{r}\" here."));
+                    }
                     None => return Fast::NeedsRuling,
                 },
             };
@@ -218,7 +233,12 @@ fn fast_path(state: &mut WorldState, actor: &EntityId, intent: &Intent) -> Fast 
         }
         Intent::Take { item } => {
             let Some(id) = find(state, actor, item.as_str()) else {
-                return fail(format!("You don't see \"{item}\" here."));
+                // Something nobody listed: the referee may decide it is there,
+                // unless something by that name is already here out of reach.
+                if improvise == Improvise::Strict || exists_at(state, &loc, item.as_str()) {
+                    return fail(format!("You don't see \"{item}\" here."));
+                }
+                return Fast::NeedsRuling;
             };
             let e = state.get(&id).expect("found").clone();
             let holder = e.container.as_ref().and_then(|c| state.get(c)).cloned();
@@ -522,7 +542,102 @@ fn names_to_ids(mut v: Value, state: &WorldState) -> Value {
     v
 }
 
+/// Check and tidy the referee's create ops: enforce the world's policy, give each
+/// new entity a fresh id (renaming references to it in the same outcome), and
+/// mark it improvised.
+fn sanitize_creates(
+    changes: &[Value],
+    state: &WorldState,
+    policy: Improvise,
+) -> Result<Vec<Value>, String> {
+    const REFS: &[&str] = &[
+        "entity",
+        "container",
+        "item",
+        "character",
+        "exit",
+        "from",
+        "to",
+    ];
+    let mut renames: BTreeMap<String, String> = BTreeMap::new();
+    let mut taken: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for v in changes {
+        let mut v = v.clone();
+        if let Value::Object(o) = &mut v {
+            for key in REFS {
+                if let Some(Value::String(r)) = o.get(*key)
+                    && let Some(new) = renames.get(r)
+                {
+                    o.insert((*key).to_owned(), Value::String(new.clone()));
+                }
+            }
+            if o.get("op").and_then(Value::as_str) == Some("create") {
+                if policy == Improvise::Strict {
+                    return Err("this world allows no new objects; rule that it isn't there".into());
+                }
+                let kind = o.get("kind").and_then(Value::as_str).unwrap_or("item");
+                if kind != "item" {
+                    return Err(format!("only items may be created, not {kind}"));
+                }
+                let name = o
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                if name.is_empty() {
+                    return Err("a created item needs a name".into());
+                }
+                let asked = o.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+                let base: String = {
+                    let src = if asked.trim().is_empty() {
+                        name.as_str()
+                    } else {
+                        asked.as_str()
+                    };
+                    let slug: String = src
+                        .to_lowercase()
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                        .collect();
+                    let slug = slug.trim_matches('_').to_owned();
+                    let slug = ["a_", "an_", "the_"]
+                        .iter()
+                        .find_map(|a| slug.strip_prefix(a).map(str::to_owned))
+                        .unwrap_or(slug);
+                    if slug.is_empty() {
+                        "thing".into()
+                    } else {
+                        slug
+                    }
+                };
+                let mut id = base.clone();
+                let mut n = 2;
+                while state.get(&EntityId::from(id.as_str())).is_some() || taken.contains(&id) {
+                    id = format!("{base}_{n}");
+                    n += 1;
+                }
+                taken.insert(id.clone());
+                if asked != id {
+                    renames.insert(asked, id.clone());
+                }
+                o.insert("id".into(), Value::String(id));
+                o.insert("kind".into(), Value::String("item".into()));
+                let props = o.entry("props").or_insert_with(|| json!({}));
+                if !props.is_object() {
+                    *props = json!({});
+                }
+                props["improvised"] = Value::Bool(true);
+            }
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
 pub struct Resolver {
+    improvise: Improvise,
     gateway: Arc<Gateway>,
     rules: String,
     tone: String,
@@ -567,11 +682,18 @@ impl Resolver {
             gateway,
             rules,
             tone,
+            improvise: Improvise::default(),
             ctx: CallContext {
                 role: "resolver".into(),
                 ..ctx
             },
         }
+    }
+
+    /// Set how freely the referee may add objects (from the world file).
+    pub fn with_improvise(mut self, improvise: Improvise) -> Self {
+        self.improvise = improvise;
+        self
     }
 
     /// Resolve every intent submitted at one location in one beat.
@@ -588,7 +710,7 @@ impl Resolver {
         let mut res = Resolution::default();
         let mut pending = Vec::new();
         for s in intents {
-            match fast_path(&mut work, &s.actor, &s.intent) {
+            match fast_path_with(&mut work, &s.actor, &s.intent, self.improvise) {
                 Fast::Done(effects, d) => {
                     res.effects.extend(effects);
                     res.durations.insert(s.actor.clone(), d);
@@ -627,6 +749,10 @@ impl Resolver {
                 "{who} looks closely at \"{at}\" (not a listed thing: describe what they see, from the place's description; change nothing)"
             ),
             Intent::Look { at: Some(at) } => format!("{who} looks closely at {at}"),
+            Intent::Take { item } if for_referee => format!(
+                "{who} tries to pick up \"{item}\" (not a listed thing: if it would plausibly be here, create it in their hands; otherwise it isn't here)"
+            ),
+            Intent::Take { item } => format!("{who} tries to pick up {item}"),
             other => format!("{who}: {other:?}"),
         }
     }
@@ -675,16 +801,25 @@ impl Resolver {
              - Judge each attempt by the character's sheet, what they carry, and the situation. A character succeeds only if they plausibly could; asserting success is not enough.\n\
              - Failure and partial success are normal. Prefer outcomes that keep the story moving (\"yes, but\" or \"no, and\").\n\
              - Attempts listed together happen at the same moment; rule them together.\n\
+             - {improvise}\n\
              - Change the world only through state_changes, using ids that exist. Opening a container: set_prop closed=false. Unlocking: set_prop locked=false. Revealing something hidden: set_prop hidden=null. Picking something up: move_to the character.\n\
              - Do not invent major new places or people. Stay consistent with the established facts and recent events; do not contradict them.\n\
              - actor_text is addressed to the actor in the second person (\"You...\"). public_text is plain third person about the actor. observers text is addressed to that observer in the second person.\n\
              - Describe only what each person can perceive. Never decide how anyone other than the actor feels, reacts, speaks or what they do: each character decides that on their own turn.\n\
              - Describe only the actor's own action and its immediate result, and only within duration_seconds. Don't skip ahead in time or narrate what happens afterwards.\n\
              - Never write dialogue: no quoted speech in actor_text, public_text or observers. People speak only through their own say actions.\n\
-             - The location listing is complete: nobody else is present and no other portable objects are there unless listed. Don't invent people, drinks, tools or other objects; you may describe fixed scenery from the place's description.\n\
+             - The location listing is complete: nobody else is present unless listed, and a portable object exists only if it is listed or you create it now. Any object your outcome hands to someone, sets down or leaves in the scene must be listed or created. You may describe fixed scenery from the place's description.\n\
              Call the resolve tool exactly once.",
             self.rules.trim(),
-            self.tone.trim()
+            self.tone.trim(),
+            improvise = match self.improvise {
+                Improvise::Strict =>
+                    "Nothing new may be brought into the world: only what is listed exists. An attempt on something unlisted fails because it isn't there.",
+                Improvise::Mundane =>
+                    "Everyday objects that would plausibly be here may be brought into existence when someone reaches for them or your outcome introduces them (a mug in a tavern, a candle in a shrine): add a create op, with a new id, kind \"item\", a name like \"a pewter mug\", the right container (the place, a container, or the character who now holds it) and a short description. Never create anything valuable, rare, or important to anyone's goals (no keys, weapons, money or documents), and no people or places.",
+                Improvise::Free =>
+                    "Anything that would plausibly be here may be brought into existence when someone reaches for it or your outcome introduces it: add a create op, with a new id, kind \"item\", a name, the right container and a short description. Don't create people or places.",
+            },
         );
         let user = format!(
             "Time: {now}\n\nThe location, as it truly is (including things nobody has noticed):\n{}\n\
@@ -784,8 +919,8 @@ impl Resolver {
             let Some(o) = ruling.outcomes.iter().find(|o| o.actor == s.actor.as_str()) else {
                 return Err(format!("no outcome for actor {}", s.actor));
             };
-            let ops: Vec<StateOp> = o
-                .state_changes
+            let changes = sanitize_creates(&o.state_changes, &next, self.improvise)?;
+            let ops: Vec<StateOp> = changes
                 .iter()
                 .map(|v| {
                     serde_json::from_value(names_to_ids(v.clone(), &next))
@@ -1034,6 +1169,55 @@ mod tests {
         assert!(matches!(
             fast_path(&mut s, &"mara".into(), &i),
             Fast::NeedsRuling
+        ));
+    }
+
+    #[test]
+    fn created_items_get_fresh_ids_and_follow_policy() {
+        let s = world();
+        let ops = vec![
+            json!({"op": "create", "id": "lantern", "name": "a pewter mug", "container": "tavern"}),
+            json!({"op": "move_to", "entity": "lantern", "container": "tobin"}),
+            json!({"op": "create", "name": "a tallow candle", "container": "shrine", "props": {"description": "Stubby."}}),
+        ];
+        let out = sanitize_creates(&ops, &s, Improvise::Mundane).unwrap();
+        // "lantern" is taken by the hooded lantern, so the mug gets lantern_2,
+        // and the move that referred to it follows.
+        assert_eq!(out[0]["id"], "lantern_2");
+        assert_eq!(out[1]["entity"], "lantern_2");
+        assert_eq!(out[2]["id"], "tallow_candle");
+        assert_eq!(out[2]["props"]["improvised"], true);
+        let typed: Vec<StateOp> = out
+            .into_iter()
+            .map(|v| serde_json::from_value(v).unwrap())
+            .collect();
+        let mut s2 = s.clone();
+        s2.apply_all(&typed).unwrap();
+        assert_eq!(
+            s2.get(&"lantern_2".into()).unwrap().container,
+            Some("tobin".into())
+        );
+
+        assert!(sanitize_creates(&ops, &s, Improvise::Strict).is_err());
+        let person = vec![
+            json!({"op": "create", "kind": "character", "name": "a stranger", "container": "tavern"}),
+        ];
+        assert!(sanitize_creates(&person, &s, Improvise::Free).is_err());
+    }
+
+    #[test]
+    fn unlisted_things_go_to_the_referee_unless_strict() {
+        let mut s = world();
+        let take = Intent::Take {
+            item: "a mug".into(),
+        };
+        assert!(matches!(
+            fast_path_with(&mut s, &"mara".into(), &take, Improvise::Mundane),
+            Fast::NeedsRuling
+        ));
+        assert!(matches!(
+            fast_path_with(&mut s, &"mara".into(), &take, Improvise::Strict),
+            Fast::Done(..)
         ));
     }
 
