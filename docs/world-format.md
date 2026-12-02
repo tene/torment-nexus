@@ -1,0 +1,128 @@
+# World file format
+
+A world file is TOML. It describes the starting state of a world: places, the
+ways between them, things, characters, in-world message channels, and watchers
+that end a scenario. `tn import FILE` (or the web UI's import button) checks it
+and writes it as the first event of a new world. [worlds/amulet.toml](../worlds/amulet.toml)
+is a complete example.
+
+The world generator reads this file as its instructions, so keep it accurate.
+
+## Ids and references
+
+Every location, exit, item, character and channel has an `id`: lower case
+letters, digits and underscores (`village_square`, `iron_key`). Ids must be
+unique across the whole file. Fields such as `in`, `from`, `to`, `members` and
+`knows` refer to other entries by id. Entries can be listed in any order,
+except that an item must come after the item it sits inside.
+
+Descriptions are plain prose. Multi-line strings (`"""..."""`) may be hard
+wrapped; lines are joined back into paragraphs, and a blank line starts a new
+paragraph.
+
+## `[world]` (required)
+
+| Field | Meaning |
+| --- | --- |
+| `name` | The world's name. Required. |
+| `start_secs` | World time when the story starts, in seconds since the world epoch (day 1 at 00:00). `28800` is day 1, 08:00. Default 0. |
+| `rules` | How the world works: genre, technology or magic, what ordinary people can and can't do. The referee rules by it and characters are told it. |
+| `tone` | The content profile: tone, and how explicit violence and other content may be. Used by the referee and the narrator. |
+| `improvise` | How freely the referee may bring unlisted objects into being when someone reaches for them: `"strict"` (never), `"mundane"` (everyday objects that plausibly belong, nothing valuable or important; the default), or `"free"` (anything plausible). |
+
+## `[[location]]`
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `name` | Required. |
+| `description` | What anyone there sees: layout, fixed scenery, notable features, and which way the exits lie. Required. |
+| `props` | Optional table of extra properties. |
+
+## `[[exit]]`
+
+A one-way connection from one location to another, usually with its reverse.
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Required. With `back`, the reverse exit gets the id `<id>_back`. |
+| `from`, `to` | Location ids. Required. |
+| `name` | What it is called from `from`: "the tavern door", "a narrow path up the cliff". Required. |
+| `direction` | Shown with the name: a compass direction, "up", "down", "through the arch". |
+| `description` | Optional. |
+| `travel_secs` | Seconds to walk through. Default 10. A street door is 10, a village path 60-300, a road between villages thousands. |
+| `back`, `back_direction` | Also create the reverse exit from `to` back to `from`, with this name and direction. Almost every exit should have one. |
+| `props` | `locked = true` blocks passage until someone unlocks it; `key = "<item id>"` names the key that opens it; `hidden = true` keeps it out of sight until found. |
+
+## `[[item]]`
+
+Anything portable or interactive that matters: tools, keys, letters,
+containers, valuables, furniture worth searching.
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `name` | Required. The name reads naturally in a sentence: "an iron key", "a sealed letter". |
+| `description` | Required. |
+| `in` | Where it is: a location, a character (they carry it), or a container item. Required. |
+| `props` | See below. |
+
+Item props:
+
+- `container = true`: other items can be inside it. With `closed = true` its
+  contents can't be seen or reached until it is opened; with `locked = true` it
+  must be unlocked first, and `key = "<item id>"` names the key.
+- `hidden = true`: nobody notices it until a search or a ruling reveals it.
+- `fixed = true`: it can't be picked up (a well, an altar, a bolted strongbox).
+- `channel = "<channel id>"`: whoever carries it can use that channel (a
+  sending stone, a radio).
+- `disguise = "<a look>"`: when worn, the wearer appears as this ("a hooded
+  stranger") and nobody recognizes them.
+
+Fixed scenery that is only looked at can stay in the location's description;
+the referee can describe it, and under `improvise = "mundane"` can bring
+everyday objects into being when someone reaches for them.
+
+## `[[character]]`
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `name` | Required. |
+| `in` | Starting location id. Required. |
+| `description` | What others see: build, clothes, manner. Its first clause is how strangers see them, so start with a short look: "A wiry woman in a travel-stained green cloak, ...". Required. |
+| `looks` | Optional short look for strangers, overriding the first clause of the description. |
+| `sheet` | Who they are and what they can do: background, personality, skills, limits, what they carry and why. Only their own mind sees it. |
+| `goals` | What they want, in the second person ("You want..."). Only their own mind sees it. Conflicting and overlapping goals make stories. |
+| `knows` | Ids of characters they already know by name. Everyone else is a stranger until introduced. Villagers know each other; newcomers know nobody. |
+| `mind` | `"player"` (the default: a main character with private notes and memory), `"npc"` (a lighter supporting character), or `"none"` (never acts on their own). |
+| `model` | Optional model profile from `torment.toml`, overriding the default for this character. |
+| `props` | Optional extra properties. |
+
+## `[[channel]]`
+
+An in-world way to send messages that reaches members wherever they are: a
+letter thread, a pair of sending stones, a gossip board.
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `name` | Required. The name reads naturally after "send to": "the Guild's sending stones". |
+| `description` | How it works, shown to those who can use it. |
+| `members` | Character ids who can always use it. Anyone carrying an item with `channel = "<id>"` can use it too, so access passes with the item. |
+
+## `[[watcher]]`
+
+A condition that ends the scenario when it becomes true.
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `description` | Required. The description is shown when it fires. |
+| `when` | A list of conditions that must all hold: `{ entity = "<id>", at = "<location id>" }` (the entity is in that location, carried or not), or `{ entity = "<id>", within = "<id>" }` (the entity is inside that location, character or container, at any depth). |
+| `effect` | `"end_scenario"` (the default, and the only one so far). |
+
+## A good scenario
+
+- 4 to 10 locations forming a connected map (some loops are good), with
+  descriptions that mention what lies in each direction.
+- 2 to 4 player characters whose goals overlap or conflict, plus a few NPCs who
+  belong to the place and have their own small wants.
+- A few items that matter to the goals (a key, a letter, a hidden stash), some
+  of them locked, hidden or carried by someone.
+- At least one watcher for the scenario's main outcome.

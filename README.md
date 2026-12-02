@@ -42,6 +42,15 @@ export ANTHROPIC_API_KEY=...          # or whatever variables your backends name
 ./target/release/tn serve                                          # log browser and story reader at http://127.0.0.1:8080/
 ```
 
+To make new worlds from the web UI, set a password (`TN_WEB_PASSWORD`, or
+`[web] password` in `torment.toml`) and run `tn serve`. Sign in, choose **New
+world**, and describe the setting, the people and what they want. The
+`worldbuild` model writes a world file and fixes it until it loads. You can then
+edit it by hand, regenerate it, or revise it with instructions ("add a second
+island", "make the officer an NPC"), and import it. Each generation is capped at
+`[web] generation_max_usd` ($2 by default). The format is documented in
+[docs/world-format.md](docs/world-format.md).
+
 `tn run` and `tn story --render` require `--max-usd`. Narration style (person, tense,
 interiority, a style guide) and your own content profile live under `[story]` in
 `torment.toml`; the world's `tone` is its content profile.

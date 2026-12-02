@@ -22,8 +22,22 @@ use tn_core::{
 };
 use tn_store::{EventQuery, Store};
 
-/// Build the router. Every route only reads.
+mod worlds;
+
+pub use worlds::App;
+
+/// A read-only router: the log browser and story reader.
 pub fn router(store: Store) -> Router {
+    app(App::read_only(store))
+}
+
+/// The full router. Changes (world generation and import) need the password,
+/// and generation needs a gateway.
+pub fn app(app: App) -> Router {
+    read_routes().merge(worlds::routes()).with_state(app)
+}
+
+fn read_routes() -> Router<App> {
     Router::new()
         .route("/", get(index))
         .route("/b/{branch}", get(branch_log))
@@ -31,7 +45,6 @@ pub fn router(store: Store) -> Router {
         .route("/e/{event}", get(event_detail))
         .route("/call/{id}", get(call_detail))
         .route("/s/{branch}/{character}", get(story_page))
-        .with_state(store)
 }
 
 struct WebError(String);
@@ -99,6 +112,14 @@ pre { background:var(--chip); padding:10px; border-radius:6px; overflow:auto; wh
 .scene { margin-bottom:28px; }
 #here { scroll-margin-top:12px; }
 .switch { font:13px system-ui, sans-serif; }
+textarea, input[type=password], input[type=text] { width:100%; font:13px/1.45 ui-monospace, monospace; background:var(--chip); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:8px; }
+textarea.prose-in { font:15px/1.5 ui-serif, Georgia, serif; }
+.actions { display:flex; gap:8px; flex-wrap:wrap; margin:10px 0 18px; font:14px system-ui, sans-serif; }
+.actions button.primary { background:var(--accent); color:var(--bg); border-color:var(--accent); }
+.problem { border-left:3px solid var(--hidden); padding:6px 10px; color:var(--hidden); white-space:pre-wrap; font:13px ui-monospace, monospace; }
+.ok { color:var(--muted); font:13px system-ui, sans-serif; }
+label { display:block; font:600 14px system-ui, sans-serif; margin:14px 0 4px; }
+#working { display:none; font:14px system-ui, sans-serif; color:var(--muted); }
 @media (max-width: 640px) { .log td.t, .log td.k { display:none; } }
 "#;
 
@@ -106,7 +127,7 @@ fn page(title: &str, body: &str) -> Html<String> {
     Html(format!(
         "<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width, initial-scale=1'>\
          <title>{} · Torment Nexus</title><style>{STYLE}</style></head><body>\
-         <header><a href='/'>Torment Nexus</a><span class=muted>read-only</span></header><main>{body}</main></body></html>",
+         <header><a href='/'>Torment Nexus</a><a href='/new'>New world</a><a href='/drafts'>Drafts</a></header><main>{body}</main></body></html>",
         esc(title)
     ))
 }
@@ -115,7 +136,7 @@ async fn index(State(store): State<Store>) -> WebResult<Html<String>> {
     let mut body = String::from("<h1>Worlds</h1>");
     let worlds = store.worlds().await?;
     if worlds.is_empty() {
-        body.push_str("<p class=muted>No worlds yet. Import one with <code>tn import worlds/amulet.toml</code>.</p>");
+        body.push_str("<p class=muted>No worlds yet. <a href='/new'>Generate one</a>, or import one with <code>tn import worlds/amulet.toml</code>.</p>");
     }
     for w in worlds {
         body.push_str(&format!("<h2>{}</h2><ul>", esc(&w.name)));

@@ -14,6 +14,8 @@ pub struct TormentConfig {
     pub database: PathBuf,
     #[serde(default)]
     pub story: StoryConfig,
+    #[serde(default)]
+    pub web: WebConfig,
     #[serde(flatten)]
     pub llm: LlmConfig,
 }
@@ -25,6 +27,26 @@ pub struct StoryConfig {
     #[serde(flatten)]
     pub style: tn_story::Style,
     pub content: String,
+}
+
+/// `tn serve` settings.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct WebConfig {
+    /// Needed to make or change anything from the web UI. `TN_WEB_PASSWORD`
+    /// overrides it. Without either, the UI is read-only.
+    pub password: Option<String>,
+    /// Spending cap for each world generation or revision.
+    pub generation_max_usd: f64,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            password: None,
+            generation_max_usd: 2.0,
+        }
+    }
 }
 
 fn default_db() -> PathBuf {
