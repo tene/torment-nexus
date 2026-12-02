@@ -731,7 +731,8 @@ pub struct Choice {
     pub options: OptionSource,    // fixed list, catalog query, or generated
     pub rules: PickRules,         // pick N, allocate points, budget, prereqs, exclusions
     pub timing: ChoiceTiming,     // next turn, next rest, before insertion
-    pub approval: Approval,       // auto, resolver review, or human approval
+    pub chooser: Chooser,         // Agent (default), Human, or AgentProposes (human confirms)
+    pub approval: Approval,       // auto (default), resolver review, or human approval
     pub default: Option<Pick>,    // used if the choice expires
 }
 
@@ -759,6 +760,15 @@ The flow:
 5. The engine writes a `ChoiceMade` event and the `StateChange` ops that apply
    it to the sheet. The agent's reasoning is kept as a private thought, so a
    reader can open "why did she take the fire perk?".
+
+**Who chooses.** By default the character's agent chooses and approval is
+automatic, with code validation only. A world, character, or individual choice
+can instead set `chooser = Human`: the choice then appears in the reader UI
+(behind the write password, §16.1) with the same options, costs and validation,
+and the human's pick is recorded as a `ChoiceMade` event marked as human-made.
+`AgentProposes` lets the agent pick and explain, and the human confirms or
+overrides. While a human choice is pending the character keeps acting; the
+choice can expire to its default after a configured time.
 
 **In character or out of character.** An *in-character* choice is framed as
 something the character does in the world: training during downtime,
@@ -1120,11 +1130,11 @@ stored the same way.
 7. **Access:** read-only by default, password for anything that changes the
    world (§16.1).
 
+8. **Development choices** are made by the agent and approved automatically
+   by default. A human reader can be configured as the chooser (§11.2).
+9. **Spaceship scenario:** three characters with conflicting goals: one
+   repairing the ship, one hunting a stowaway, one trying to take the bridge.
+
 ### 20.2 Still open
 
-1. **Who approves development choices by default?** I suggest automatic with
-   code validation, and resolver review only for choices that grant powers. You
-   can switch a character or world to human approval.
-2. **Spaceship scenario goal.** If we build it as the second test, what should
-   the agents be trying to do (repair the ship, find a stowaway, take over the
-   bridge)?
+None right now. New questions will come out of running milestone 1.

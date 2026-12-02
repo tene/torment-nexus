@@ -127,7 +127,9 @@ get stuck. Those numbers tune everything after.
 - Development choices: pending choices, the `choose` tool, validation and
   approval, generated options (§11.2).
 - Catalogs and point-buy character creation with an insertion step (§11.3).
-- Second test scenario: a contained spaceship.
+- Human-as-chooser for development choices in the UI (§11.2).
+- Second test scenario: a contained spaceship with three characters whose goals
+  conflict: repair the ship, find a stowaway, take over the bridge.
 
 ## Phase 6: The world beyond the players
 
