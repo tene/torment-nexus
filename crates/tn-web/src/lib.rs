@@ -22,6 +22,7 @@ use tn_core::{
 };
 use tn_store::{EventQuery, Store};
 
+mod runs;
 mod worlds;
 
 pub use worlds::App;
@@ -34,7 +35,10 @@ pub fn router(store: Store) -> Router {
 /// The full router. Changes (world generation and import) need the password,
 /// and generation needs a gateway.
 pub fn app(app: App) -> Router {
-    read_routes().merge(worlds::routes()).with_state(app)
+    read_routes()
+        .merge(worlds::routes())
+        .merge(runs::routes())
+        .with_state(app)
 }
 
 fn read_routes() -> Router<App> {
@@ -119,6 +123,8 @@ textarea.prose-in { font:15px/1.5 ui-serif, Georgia, serif; }
 .problem { border-left:3px solid var(--hidden); padding:6px 10px; color:var(--hidden); white-space:pre-wrap; font:13px ui-monospace, monospace; }
 .ok { color:var(--muted); font:13px system-ui, sans-serif; }
 label { display:block; font:600 14px system-ui, sans-serif; margin:14px 0 4px; }
+.runbox { display:flex; gap:12px; align-items:center; flex-wrap:wrap; padding:8px 12px; margin:0 0 12px; border:1px solid var(--line); border-radius:8px; background:var(--chip); font:14px system-ui, sans-serif; }
+.runbox form { margin:0; display:flex; gap:6px; align-items:center; }
 #working { display:none; font:14px system-ui, sans-serif; color:var(--muted); }
 @media (max-width: 640px) { .log td.t, .log td.k { display:none; } }
 "#;
@@ -428,14 +434,17 @@ const KINDS: &[&str] = &[
 ];
 
 async fn branch_log(
-    State(store): State<Store>,
+    State(app): State<App>,
+    headers: axum::http::HeaderMap,
     Path(branch): Path<String>,
     Query(f): Query<Filter>,
 ) -> WebResult<Html<String>> {
     let branch: BranchId = branch
         .parse()
         .map_err(|_| WebError("not a branch id".into()))?;
+    let store = app.store.clone();
     let b = store.branch(branch).await?;
+    let controls = runs::panel(&app, &headers, &b).await?;
     let world = store
         .worlds()
         .await?
@@ -538,7 +547,10 @@ async fn branch_log(
     );
     let body = body.replacen(
         "</h1>",
-        &format!("</h1><p>Read the story as: {}</p>", readers.join(" · ")),
+        &format!(
+            "</h1>{controls}<p>Read the story as: {}</p>",
+            readers.join(" · ")
+        ),
         1,
     );
     Ok(page(&format!("{world} · {}", b.label), &body))

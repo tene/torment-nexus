@@ -215,6 +215,92 @@ description = "An old keeper."
             .collect()
     }
 
+    async fn signed_in(app: &Router) -> String {
+        let (_, headers, _) = send(app, form("/login", "", "password=sesame")).await;
+        headers[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned()
+    }
+
+    async fn wait_for(app: &Router, cookie: &str, uri: &str, text: &str) -> String {
+        for _ in 0..200 {
+            let (_, _, page) = send(
+                app,
+                Request::get(uri)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            if page.contains(text) {
+                return page;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("{uri} never showed {text:?}");
+    }
+
+    #[tokio::test]
+    async fn runs_start_and_pause_from_the_log_page() {
+        let store = Store::open_in_memory().await.unwrap();
+        let (_, b) = tn_world::import(&store, &tn_world::WorldFile::parse(ISLAND).unwrap())
+            .await
+            .unwrap();
+        // The keeper just waits, a minute at a time.
+        let mock = Arc::new(MockBackend::with_handler("mock", |_| {
+            Ok(MockBackend::tool_call(
+                "wait",
+                serde_json::json!({"minutes": 1}),
+            ))
+        }));
+        let cfg: LlmConfig = toml::from_str(&CONFIG.replace("worldbuild", "player")).unwrap();
+        let mut backends: HashMap<String, Arc<dyn LlmBackend>> = HashMap::new();
+        backends.insert("mock".into(), mock);
+        let gw = Arc::new(
+            Gateway::with_backends(&cfg, backends, Arc::new(MemorySink::default()))
+                .await
+                .unwrap(),
+        );
+        let app = app(App::new(store.clone(), Some(gw), Some("sesame".into())));
+        let log = format!("/b/{}", b.id);
+
+        // Signed out: no controls, and starting is refused.
+        let (_, page) = get_text(&app, &log).await;
+        assert!(!page.contains("class=runbox"));
+        let (status, _, _) = send(&app, form(&format!("{log}/run"), "", "max_usd=1")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(store.head_seq(b.id).await.unwrap(), 1);
+
+        let cookie = signed_in(&app).await;
+        wait_for(&app, &cookie, &log, "Not running.").await;
+
+        // A capped run stops at its beat limit.
+        send(
+            &app,
+            form(&format!("{log}/run"), &cookie, "max_usd=1&max_beats=3"),
+        )
+        .await;
+        wait_for(&app, &cookie, &log, "beat limit reached").await;
+        assert!(store.head_seq(b.id).await.unwrap() > 1);
+
+        // An open-ended run keeps going until paused.
+        send(
+            &app,
+            form(&format!("{log}/run"), &cookie, "max_usd=1&max_beats="),
+        )
+        .await;
+        wait_for(&app, &cookie, &log, "<b>Running</b>").await;
+        send(&app, form(&format!("{log}/pause"), &cookie, "")).await;
+        wait_for(&app, &cookie, &log, "Stopped: paused").await;
+        // A bad cap is refused.
+        let (status, _, _) = send(&app, form(&format!("{log}/run"), &cookie, "max_usd=lots")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
     #[tokio::test]
     async fn read_only_without_a_password() {
         let store = Store::open_in_memory().await.unwrap();

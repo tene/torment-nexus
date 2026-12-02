@@ -35,6 +35,8 @@ pub struct App {
     session: String,
     /// Spending cap for each generate, regenerate or revise.
     pub generation_max_usd: f64,
+    /// Simulations running in this server, by branch.
+    pub(crate) runs: crate::runs::Runs,
 }
 
 impl App {
@@ -45,6 +47,7 @@ impl App {
             password: None,
             session: String::new(),
             generation_max_usd: 2.0,
+            runs: Default::default(),
         }
     }
 
@@ -55,10 +58,11 @@ impl App {
             password: password.filter(|p| !p.is_empty()),
             session: ulid::Ulid::new().to_string(),
             generation_max_usd: 2.0,
+            runs: Default::default(),
         }
     }
 
-    fn signed_in(&self, headers: &HeaderMap) -> bool {
+    pub(crate) fn signed_in(&self, headers: &HeaderMap) -> bool {
         self.password.is_some()
             && headers
                 .get_all(header::COOKIE)
@@ -70,7 +74,7 @@ impl App {
     }
 
     /// Ok if signed in, otherwise the page to show instead.
-    fn gate(&self, headers: &HeaderMap, next: &str) -> Result<(), Response> {
+    pub(crate) fn gate(&self, headers: &HeaderMap, next: &str) -> Result<(), Response> {
         if self.signed_in(headers) {
             return Ok(());
         }
