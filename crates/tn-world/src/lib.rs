@@ -160,6 +160,14 @@ pub struct CharacterDef {
     pub goals: String,
     #[serde(rename = "in")]
     pub location: String,
+    /// A short look others see before they know the name ("a wiry woman in a
+    /// green cloak"). Defaults to the first clause of the description.
+    #[serde(default)]
+    pub looks: Option<String>,
+    /// Characters this one already knows by name. Everyone else is a stranger
+    /// until introduced.
+    #[serde(default)]
+    pub knows: Vec<String>,
     #[serde(default)]
     pub mind: MindKind,
     /// A model profile from torment.toml, overriding the role default.
@@ -251,6 +259,16 @@ impl WorldFile {
                 "entity #{i}: {e} (items must be listed after their containers)"
             ))
         })?;
+        for c in &self.characters {
+            for k in &c.knows {
+                if !self.characters.iter().any(|o| &o.id == k) {
+                    return Err(WorldError::Invalid(format!(
+                        "character {} knows unknown character {k}",
+                        c.id
+                    )));
+                }
+            }
+        }
         for w in &self.watchers {
             for c in &w.when {
                 for r in [Some(&c.entity), c.within.as_ref(), c.at.as_ref()]
@@ -328,6 +346,12 @@ impl WorldFile {
             props.insert("description".into(), json!(c.description));
             props.insert("sheet".into(), json!(c.sheet));
             props.insert("goals".into(), json!(c.goals));
+            if let Some(l) = &c.looks {
+                props.insert("looks".into(), json!(l));
+            }
+            if !c.knows.is_empty() {
+                props.insert("knows".into(), json!(c.knows));
+            }
             ops.push(StateOp::Create {
                 id: c.id.as_str().into(),
                 kind: EntityKind::Character,

@@ -383,7 +383,7 @@ impl LlmMind {
              Who you are:\n{desc}\n{sheet}\n\nWhat you want:\n{goals}\n\n\
              The world:\n{rules}\n\nTone:\n{tone}\n\n\
              Each turn, do exactly one thing in the world with one tool call (say, look, move, take, drop, give, use, act or wait). \
-             {private}Refer to people, things and ways out by the ids in square brackets. \
+             {private}Refer to people, things and ways out by the ids in square brackets. People you don't know by name appear as how they look, with a handle in brackets; you learn names by hearing them. \
              Actions take time; others act meanwhile. Things you attempt may fail. \
              Lines in [brackets] marked as from outside the story are not your character's own thoughts; you may ignore them.\n\
              When you think, think as {name}: first person, brief, about what {name} wants and will do next. You are not the author: \

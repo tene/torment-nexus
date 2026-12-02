@@ -3,6 +3,8 @@
 
 use tn_core::{Entity, EntityId, EntityKind, ExitTarget, WorldState};
 
+use crate::recognize;
+
 fn flag(e: &Entity, key: &str) -> bool {
     e.props.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
 }
@@ -109,6 +111,11 @@ pub fn find(state: &WorldState, observer: &EntityId, reference: &str) -> Option<
     if let Some(e) = candidates.iter().find(|e| e.id.as_str() == r) {
         return Some(e.id.clone());
     }
+    if let Some(e) = recognize::by_alias(state, r)
+        && candidates.iter().any(|c| c.id == e.id)
+    {
+        return Some(e.id.clone());
+    }
     let want = normalize(r);
     if want.is_empty() {
         return None;
@@ -116,11 +123,23 @@ pub fn find(state: &WorldState, observer: &EntityId, reference: &str) -> Option<
     if let Some(e) = candidates.iter().find(|e| normalize(&e.name) == want) {
         return Some(e.id.clone());
     }
+    // People are also known by how they look.
+    let look = |e: &Entity| {
+        (e.kind == EntityKind::Character).then(|| normalize(&recognize::looks(state, e)))
+    };
+    if let Some(e) = candidates
+        .iter()
+        .find(|e| look(e).as_deref() == Some(want.as_str()))
+    {
+        return Some(e.id.clone());
+    }
     let partial: Vec<_> = candidates
         .iter()
         .filter(|e| {
             let n = normalize(&e.name);
-            n.contains(&want) || want.contains(&n)
+            n.contains(&want)
+                || want.contains(&n)
+                || look(e).is_some_and(|l| l.contains(&want) || want.contains(&l))
         })
         .collect();
     match partial.as_slice() {
@@ -170,7 +189,13 @@ pub fn look_around(state: &WorldState, observer: &EntityId) -> String {
     let people: Vec<String> = characters_at(state, &loc.id)
         .into_iter()
         .filter(|c| &c.id != observer)
-        .map(|c| format!("{} [{}]: {}", c.name, c.id, description(c)))
+        .map(|c| {
+            format!(
+                "{}: {}",
+                recognize::label(state, observer, c),
+                description(c)
+            )
+        })
         .collect();
     if !people.is_empty() {
         out.push_str("\nPeople here:\n- ");
@@ -203,7 +228,15 @@ pub fn look_at(state: &WorldState, observer: &EntityId, target: &EntityId) -> St
     if e.kind == EntityKind::Location {
         return look_around(state, observer);
     }
-    let mut out = format!("{} [{}]: {}", e.name, e.id, description(e));
+    let mut out = if e.kind == EntityKind::Character {
+        format!(
+            "{}: {}",
+            recognize::label(state, observer, e),
+            description(e)
+        )
+    } else {
+        format!("{} [{}]: {}", e.name, e.id, description(e))
+    };
     match e.kind {
         EntityKind::Exit => out = format!("{}. {}", exit_label(state, e), description(e)),
         EntityKind::Character => {
@@ -311,9 +344,15 @@ mod tests {
         assert_eq!(find(&s, &mara, "lockpick"), Some("lockpicks".into()));
         assert_eq!(find(&s, &mara, "Tobin"), None, "Tobin is in the tavern");
         let look = look_around(&s, &mara);
+        let alias = recognize::alias(s.get(&"wren".into()).unwrap());
         assert!(
-            look.contains("Wren [wren]") && look.contains("to The Crooked Lantern [square_tavern]")
+            look.contains(&format!("A freckled youth with ink-stained fingers and a sealed letter tucked in their belt [{alias}]"))
+                && look.contains("to The Crooked Lantern [square_tavern]"),
+            "{look}"
         );
-        assert!(!look.contains("Mara Venn"));
+        assert!(!look.contains("Mara Venn") && !look.contains("[wren]"));
+        // Strangers can be named by handle or by how they look.
+        assert_eq!(find(&s, &mara, &format!("[{alias}]")), Some("wren".into()));
+        assert_eq!(find(&s, &mara, "the freckled youth"), Some("wren".into()));
     }
 }

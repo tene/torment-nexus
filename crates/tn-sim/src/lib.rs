@@ -7,6 +7,7 @@ pub mod engine;
 pub mod memory;
 pub mod mind;
 pub mod perceive;
+pub mod recognize;
 pub mod resolver;
 
 pub use engine::{Engine, EngineConfig, StopReason, llm_minds};

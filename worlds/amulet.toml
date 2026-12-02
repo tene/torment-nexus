@@ -163,6 +163,7 @@ the locals if you can.
 id = "tobin"
 name = "Tobin Hale"
 in = "tavern"
+knows = ["hollis"]
 description = "A broad-shouldered man with a short beard and a merchant's good boots, nursing a drink."
 sheet = """
 A former caravan guard, now hired muscle. Strong, patient, observant, not much of
@@ -180,6 +181,7 @@ who hired you.
 id = "wren"
 name = "Wren"
 in = "square"
+knows = ["hollis", "ada"]
 description = "A freckled youth with ink-stained fingers and a sealed letter tucked in their belt."
 sheet = "A village errand-runner, curious and chatty, who knows everyone's business."
 goals = "Deliver the sealed letter in your belt to Sister Ada at the shrine, then go about your day."
@@ -188,6 +190,7 @@ goals = "Deliver the sealed letter in your belt to Sister Ada at the shrine, the
 id = "hollis"
 name = "Hollis"
 in = "tavern"
+knows = ["wren", "ada"]
 mind = "npc"
 description = "The tavern keeper: aproned, red-faced, wiping the same mug over and over."
 sheet = """
@@ -200,6 +203,7 @@ goals = "Keep the tavern running, sell drinks, and keep strangers out of the cel
 id = "ada"
 name = "Sister Ada"
 in = "shrine"
+knows = ["wren", "hollis"]
 mind = "npc"
 description = "An elderly woman in a plain grey habit, tending the candles."
 sheet = """
