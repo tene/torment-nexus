@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = ["crates/tn-core", "crates/tn-store", "crates/tn-llm", "crates/tn-sim", "crates/tn"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/tene/torment-nexus"
+
+[workspace.dependencies]
+tn-core = { path = "crates/tn-core" }
+tn-store = { path = "crates/tn-store" }
+tn-llm = { path = "crates/tn-llm" }
+tn-sim = { path = "crates/tn-sim" }
+
+anyhow = "1"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive", "env"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ulid = { version = "1", features = ["serde"] }
+wiremock = "0.6"
+tempfile = "3"

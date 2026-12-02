@@ -874,10 +874,13 @@ The human is primarily a reader and curator. Light-touch levers, all recorded as
 ```rust
 #[async_trait]
 pub trait Mind: Send + Sync {
-    /// Called when this mind's character(s) are due. Returns one intent per character.
-    async fn take_turn(&self, turn: TurnContext<'_>) -> Result<Vec<Intent>>;
+    /// Called when this mind's character is due. Returns that character's intent.
+    async fn take_turn(&self, turn: TurnContext<'_>) -> Result<Intent, SimError>;
 }
 ```
+
+One `Mind` per character. A location agent is a shared object that hands out a
+`Mind` for each NPC it voices and batches their turns into one LLM call.
 
 Implementations: `LlmPlayerMind`, `LocationMind`, `HumanMind` (waits on the
 UI), `ScriptedMind` (for tests), and later `RemoteMind` (federation).
@@ -907,13 +910,13 @@ api_key_env = "OPENROUTER_API_KEY"
 [models.strong]
 backend = "anthropic"
 model = "claude-opus-5-5"
-price_per_mtok = { input = 5.0, output = 25.0 }   # used for budgeting
+price_per_mtok = { input = 4.0, output = 20.0 }   # used for budgeting
 max_output_tokens = 4000
 
 [models.fast]
 backend = "anthropic"
 model = "claude-haiku-5-5"
-price_per_mtok = { input = 1.0, output = 5.0 }
+price_per_mtok = { input = 0.10, output = 0.50 }
 
 [models.local]
 backend = "local"

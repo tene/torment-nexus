@@ -4,7 +4,7 @@ Each phase ends with something you can run and look at. Later phases depend on
 the event log, perception and gateway being solid, so the early phases spend
 their effort there. Section numbers refer to [design.md](design.md).
 
-## Phase 0: Skeleton
+## Phase 0: Skeleton (done)
 
 The plumbing every later phase stands on. No stories yet.
 
