@@ -21,6 +21,7 @@ use tokio::sync::broadcast;
 
 use crate::describe::{look_around, name_of};
 use crate::mind::{LlmMind, Mind, MindConfig, SimError, TurnContext, TurnOutput};
+use crate::recognize;
 use crate::resolver::{Resolver, Submitted, failure, recent_line};
 
 #[derive(Clone, Debug)]
@@ -158,8 +159,15 @@ impl Engine {
     async fn write(
         &self,
         draft: EventDraft,
-        perceptions: Vec<PerceptionDraft>,
+        mut perceptions: Vec<PerceptionDraft>,
     ) -> Result<Event, StoreError> {
+        // Each observer reads people they don't know by name as what they look like.
+        if !perceptions.is_empty() {
+            let (_, state) = self.store.head_state(self.branch).await?;
+            for p in &mut perceptions {
+                p.text = recognize::for_observer(&state, &p.observer, &p.text);
+            }
+        }
         let ev = self.store.append(self.branch, draft, perceptions).await?;
         let _ = self.events.send(ev.clone());
         Ok(ev)

@@ -51,6 +51,14 @@ cap or a budget is hit, or a beat or world-time limit is reached; running again
 continues from where it stopped. To run on a local model, point the `player`,
 `location` and `resolver` roles at an Ollama or other OpenAI-compatible profile.
 
+Characters start as strangers unless the world file says otherwise
+(`knows = ["hollis"]` on a character). Until someone is introduced, others see
+them by how they look ("a wiry woman in a travel-stained green cloak", or a
+character's `looks` field) and refer to them by a handle instead of their id. Names
+are learned by hearing them: saying your own name, or being addressed by name. The
+referee can also introduce people, and an equipped item with a `disguise` prop
+changes how its wearer looks and stops anyone recognizing them.
+
 Long runs don't drown a character's prompt. Once enough has piled up, the
 `summarize` role folds older moments into a private summary and a few specific
 memories, and each turn recalls the older moments that bear on the present.

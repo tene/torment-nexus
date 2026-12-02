@@ -23,6 +23,7 @@ use crate::describe::{
     name_of,
 };
 use crate::perceive;
+use crate::recognize;
 pub use tn_world::Improvise;
 
 /// One intent submitted in a beat.
@@ -63,6 +64,40 @@ fn outcome_kind(
         hidden_truth: hidden.filter(|h| !h.trim().is_empty()),
         duration: Some(d),
     }
+}
+
+/// Names learned by hearing them: a speaker who says their own name introduces
+/// themselves to everyone who hears the words, and someone addressed by name is
+/// introduced to the others.
+fn speech_introductions(
+    state: &WorldState,
+    speaker: &EntityId,
+    text: &str,
+    volume: Volume,
+    to: Option<&EntityId>,
+) -> Vec<StateOp> {
+    let hearers: Vec<EntityId> = match volume {
+        Volume::Whisper => to.into_iter().cloned().collect(),
+        _ => perceive::bystanders(state, speaker),
+    };
+    let mut pairs = Vec::new();
+    if let Some(me) = state.get(speaker)
+        && recognize::mentions(text, &me.name)
+    {
+        pairs.extend(hearers.iter().map(|h| (h.clone(), speaker.clone())));
+    }
+    if let Some(t) = to.and_then(|t| state.get(t))
+        && recognize::mentions(text, &t.name)
+    {
+        pairs.extend(
+            hearers
+                .iter()
+                .chain(std::iter::once(speaker))
+                .filter(|h| **h != t.id)
+                .map(|h| (h.clone(), t.id.clone())),
+        );
+    }
+    recognize::introduce_all(state, &pairs)
 }
 
 /// A failed attempt that only the actor notices.
@@ -131,10 +166,11 @@ fn fast_path_with(
         Intent::Say { text, to, volume } => {
             let to = to.as_ref().and_then(|t| find(state, actor, t.as_str()));
             let perceptions = perceive::speech(state, actor, text, *volume, to.as_ref());
+            let ops = speech_introductions(state, actor, text, *volume, to.as_ref());
             Fast::Done(
                 vec![Effect {
                     actor: actor.clone(),
-                    ops: vec![],
+                    ops,
                     kind: EventKind::Speech {
                         speaker: actor.clone(),
                         text: text.clone(),
@@ -422,6 +458,9 @@ struct RulingOutcome {
     /// Observer id to what they perceive instead; "" means they notice nothing.
     #[serde(default)]
     observers: BTreeMap<String, String>,
+    /// Characters who learn the actor's name from this outcome.
+    #[serde(default)]
+    introduced_to: Vec<String>,
 }
 
 fn default_secs() -> i64 {
@@ -452,7 +491,8 @@ fn resolve_tool() -> ToolDef {
                                 "description": "Changes to world state this outcome causes. Use only ids that exist. Ops: {\"op\":\"move_to\",\"entity\":id,\"container\":id} | {\"op\":\"set_prop\",\"entity\":id,\"key\":k,\"value\":v} (value null removes) | {\"op\":\"create\",\"id\":new_id,\"kind\":\"item\",\"name\":n,\"container\":id,\"props\":{\"description\":d}} | {\"op\":\"destroy\",\"entity\":id} | {\"op\":\"rename\",\"entity\":id,\"name\":n}",
                                 "items": {"type": "object"}
                             },
-                            "observers": {"type": "object", "description": "Optional per-observer text, keyed by character id, overriding public_text. Empty string means that observer notices nothing.", "additionalProperties": {"type": "string"}}
+                            "observers": {"type": "object", "description": "Optional per-observer text, keyed by character id, overriding public_text. Empty string means that observer notices nothing.", "additionalProperties": {"type": "string"}},
+                            "introduced_to": {"type": "array", "items": {"type": "string"}, "description": "Ids of characters who learn the actor's name from this outcome (shown a name tag, told by someone, recognized from a portrait). Optional; hearing someone say a name is handled automatically."}
                         },
                         "required": ["actor", "result", "actor_text", "public_text", "duration_seconds"]
                     }
@@ -775,11 +815,26 @@ impl Resolver {
                     .contents(&s.actor)
                     .map(|i| format!("{} [{}]", i.name, i.id))
                     .collect();
+                let known: Vec<String> = work
+                    .entities
+                    .values()
+                    .filter(|o| {
+                        o.kind == EntityKind::Character
+                            && o.id != c.id
+                            && recognize::knows(work, &c.id, &o.id)
+                    })
+                    .map(|o| o.name.clone())
+                    .collect();
                 actors.push_str(&format!(
-                    "{} [{}]\n  Looks: {}\n  Sheet: {}\n  Carrying: {}\n",
+                    "{} [{}]\n  Looks: {}\n  Knows by name: {}\n  Sheet: {}\n  Carrying: {}\n",
                     c.name,
                     c.id,
                     description(c),
+                    if known.is_empty() {
+                        "nobody here".into()
+                    } else {
+                        known.join(", ")
+                    },
                     c.prop_str("sheet").unwrap_or("").trim(),
                     if carried.is_empty() {
                         "nothing".into()
@@ -808,6 +863,7 @@ impl Resolver {
              - Describe only what each person can perceive. Never decide how anyone other than the actor feels, reacts, speaks or what they do: each character decides that on their own turn.\n\
              - Describe only the actor's own action and its immediate result, and only within duration_seconds. Don't skip ahead in time or narrate what happens afterwards.\n\
              - Never write dialogue: no quoted speech in actor_text, public_text or observers. People speak only through their own say actions.\n\
+             - Write people's real names; each observer will read the names of people they don't know as what those people look like. If an outcome lets someone learn the actor's name, list them in introduced_to.\n\
              - The location listing is complete: nobody else is present unless listed, and a portable object exists only if it is listed or you create it now. Any object your outcome hands to someone, sets down or leaves in the scene must be listed or created. You may describe fixed scenery from the place's description.\n\
              Call the resolve tool exactly once.",
             self.rules.trim(),
@@ -927,9 +983,23 @@ impl Resolver {
                         .map_err(|e| format!("state change {v}: {e}"))
                 })
                 .collect::<Result<_, _>>()?;
+            let mut ops = ops;
+            let learners: Vec<(EntityId, EntityId)> = o
+                .introduced_to
+                .iter()
+                .filter_map(|r| {
+                    find(&next, &s.actor, r)
+                        .or_else(|| next.get(&r.as_str().into()).map(|e| e.id.clone()))
+                })
+                .map(|w| (w, s.actor.clone()))
+                .collect();
             let before = next.clone();
             next.apply_all(&ops)
                 .map_err(|(i, e)| format!("state change {i} for {}: {e}", s.actor))?;
+            let intro = recognize::introduce_all(&next, &learners);
+            next.apply_all(&intro)
+                .map_err(|(i, e)| format!("introduction {i} for {}: {e}", s.actor))?;
+            ops.extend(intro);
             let overrides: BTreeMap<EntityId, String> = o
                 .observers
                 .iter()
@@ -991,6 +1061,43 @@ mod tests {
         let mut s = WorldState::new();
         s.apply_all(&wf.to_ops()).unwrap();
         s
+    }
+
+    #[test]
+    fn saying_a_name_introduces() {
+        let mut s = world();
+        let say = |text: &str, to: Option<&str>, volume| Intent::Say {
+            text: text.into(),
+            to: to.map(Into::into),
+            volume,
+        };
+        let (mara, wren) = (EntityId::from("mara"), EntityId::from("wren"));
+        // No name, no introduction.
+        let (e, _) = run(&mut s, "mara", say("Nice day.", None, Volume::Normal));
+        assert!(e[0].ops.is_empty());
+        // A whisper to someone else teaches nobody here.
+        let (e, _) = run(
+            &mut s,
+            "mara",
+            say("I'm Mara.", Some("ada"), Volume::Whisper),
+        );
+        assert!(e[0].ops.is_empty());
+        let (e, _) = run(
+            &mut s,
+            "mara",
+            say("I'm Mara, by the way.", None, Volume::Normal),
+        );
+        s.apply_all(&e[0].ops).unwrap();
+        assert!(recognize::knows(&s, &wren, &mara));
+        assert!(!recognize::knows(&s, &mara, &wren));
+        // Saying your own name introduces you to everyone who hears it.
+        let (e, _) = run(
+            &mut s,
+            "wren",
+            say("Morning, Wren here.", None, Volume::Normal),
+        );
+        s.apply_all(&e[0].ops).unwrap();
+        assert!(recognize::knows(&s, &mara, &wren));
     }
 
     fn run(state: &mut WorldState, actor: &str, intent: Intent) -> (Vec<Effect>, WorldDuration) {

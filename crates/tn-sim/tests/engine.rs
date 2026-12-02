@@ -41,6 +41,7 @@ back = "the hall door"
 id = "alice"
 name = "Alice Reed"
 in = "hall"
+knows = ["bob"]
 description = "A tall woman."
 sheet = "Nimble."
 goals = "SECRET_GOAL_ALICE: put the gem in the vault."
@@ -272,6 +273,14 @@ async fn scenario_runs_to_its_watcher_and_keeps_minds_private() {
             .any(|t| t == "Bob Stone says: \"Morning, Alice.\""),
         "{heard:#?}"
     );
+    // Alice knows Bob, but Nell is a stranger to her: she hears "a porter".
+    assert!(
+        heard
+            .iter()
+            .any(|t| t == "A porter says: \"Mind the floor.\""),
+        "{heard:#?}"
+    );
+    assert!(heard.iter().all(|t| !t.contains("Nell")), "{heard:#?}");
 
     // The privacy guarantee: no mind's prompt contains another character's goals,
     // thoughts, or any hidden truth.
