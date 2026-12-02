@@ -1,21 +1,24 @@
-# Milestone 1: "The Amulet". Six places, a locked chest, conflicting goals.
+# Milestone 1: "The Amulet". Seven places, a locked chest, conflicting goals.
 #
 #   shrine
 #     |
-#   square --- tavern
+#   guild house --- square --- tavern
 #     |          | (trapdoor)
 #   forest     cellar
 #     \          /  (old tunnel)
 #      `-- tower
 #
 # Mara wants the amulet taken to the tower. Tobin has been paid to stop it
-# leaving the village. Wren just has a letter to deliver.
+# leaving the village, and reports to the Guild's factor over a pair of sending
+# stones. Wren just has a letter to deliver.
 
 [world]
 name = "The Amulet"
 start_secs = 28800   # day 1, 08:00
 rules = """
 A small, low-magic fantasy village. People are ordinary: no spells, no monsters.
+The only magic most people ever see is a costly trinket or two, like the
+Merchants' Guild's sending stones.
 Locks need keys, crowbars or a lot of noise. Anyone can try anything a normal
 person could; the outcome depends on the situation, who is watching and what
 they carry. Violence is possible but risky and draws attention.
@@ -33,8 +36,18 @@ id = "square"
 name = "Village Square"
 description = """
 A cobbled square around a dry stone well. Market stalls are still shuttered.
-The tavern's sign creaks to the east, a path climbs north to a small shrine, and
-a dirt road leaves the village westward into the forest.
+The tavern's sign creaks to the east, a path climbs north to a small shrine, a
+narrow stone house with barred windows stands on the south side, and a dirt road
+leaves the village westward into the forest.
+"""
+
+[[location]]
+id = "guildhouse"
+name = "The Guild House"
+description = """
+A narrow counting house belonging to the Merchants' Guild: a ledger desk, a
+strongbox bolted to the floor, shelves of tallies, and a shuttered window onto
+the square.
 """
 
 [[location]]
@@ -110,6 +123,16 @@ back_direction = "east"
 travel_secs = 600
 
 [[exit]]
+id = "square_guildhouse"
+from = "square"
+to = "guildhouse"
+name = "the guild house door"
+direction = "south"
+back = "the door to the square"
+back_direction = "north"
+travel_secs = 10
+
+[[exit]]
 id = "trapdoor"
 from = "tavern"
 to = "cellar"
@@ -163,25 +186,26 @@ the locals if you can.
 id = "tobin"
 name = "Tobin Hale"
 in = "tavern"
-knows = ["hollis"]
+knows = ["hollis", "orla"]
 description = "A broad-shouldered man with a short beard and a merchant's good boots, nursing a drink."
 sheet = """
 A former caravan guard, now hired muscle. Strong, patient, observant, not much of
-a talker. Carries a cudgel under his coat.
+a talker. Carries a cudgel under his coat, and a Guild sending stone: speak into
+it and the Guild's factor, Orla Penn, hears you from the guild house.
 """
 goals = """
 The Merchants' Guild has paid you to make sure the silver amulet in the tavern
 cellar does not leave the village. Someone may come for it today. Watch for
 strangers, find out what they want, and stop them, preferably without a public
 fight. If you can get the amulet into your own hands, even better. Don't reveal
-who hired you.
+who hired you. Report anything important to Orla Penn over the sending stone.
 """
 
 [[character]]
 id = "wren"
 name = "Wren"
 in = "square"
-knows = ["hollis", "ada"]
+knows = ["hollis", "ada", "orla"]
 description = "A freckled youth with ink-stained fingers and a sealed letter tucked in their belt."
 sheet = "A village errand-runner, curious and chatty, who knows everyone's business."
 goals = "Deliver the sealed letter in your belt to Sister Ada at the shrine, then go about your day."
@@ -190,7 +214,7 @@ goals = "Deliver the sealed letter in your belt to Sister Ada at the shrine, the
 id = "hollis"
 name = "Hollis"
 in = "tavern"
-knows = ["wren", "ada"]
+knows = ["wren", "ada", "orla"]
 mind = "npc"
 description = "The tavern keeper: aproned, red-faced, wiping the same mug over and over."
 sheet = """
@@ -203,7 +227,7 @@ goals = "Keep the tavern running, sell drinks, and keep strangers out of the cel
 id = "ada"
 name = "Sister Ada"
 in = "shrine"
-knows = ["wren", "hollis"]
+knows = ["wren", "hollis", "orla"]
 mind = "npc"
 description = "An elderly woman in a plain grey habit, tending the candles."
 sheet = """
@@ -212,6 +236,24 @@ spare keys with her; she hides them under the offering bowl. She will help
 someone with an honest reason.
 """
 goals = "Tend the shrine and help villagers. Don't hand keys to strangers without a good reason."
+
+[[character]]
+id = "orla"
+name = "Orla Penn"
+in = "guildhouse"
+knows = ["tobin", "hollis", "ada", "wren"]
+mind = "npc"
+description = "A thin, grey-haired woman in a good wool coat, ink on her cuffs, reading a ledger."
+sheet = """
+The Merchants' Guild's factor in the village. Careful, clever, and not a
+fighter. She hired Tobin to keep the silver amulet in the village and hears him
+through her own sending stone. She gives orders and advice; she does not go
+chasing thieves herself.
+"""
+goals = """
+Keep the silver amulet in the village for the Guild. Hear Tobin's reports over
+the sending stone and tell him what to do. Keep the Guild's hand hidden.
+"""
 
 # ---- Things ----
 
@@ -267,6 +309,25 @@ description = "A small oil lantern with a sliding shutter."
 in = "cellar"
 
 # ---- When the scenario ends ----
+
+[[item]]
+id = "stone_tobin"
+name = "a smooth grey sending stone"
+description = "A palm-sized grey stone, warm to the touch. Words spoken into it reach its twin."
+in = "tobin"
+props = { channel = "guild_stones" }
+
+[[item]]
+id = "stone_orla"
+name = "a smooth grey sending stone"
+description = "A palm-sized grey stone, warm to the touch. Words spoken into it reach its twin."
+in = "orla"
+props = { channel = "guild_stones" }
+
+[[channel]]
+id = "guild_stones"
+name = "the Guild's sending stones"
+description = "A pair of stones: whoever speaks into one is heard by whoever holds the other."
 
 [[watcher]]
 id = "amulet_at_tower"
