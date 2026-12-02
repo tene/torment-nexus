@@ -1,0 +1,144 @@
+# Torment Nexus: Roadmap
+
+Each phase ends with something you can run and look at. Later phases depend on
+the event log, perception and gateway being solid, so the early phases spend
+their effort there. Section numbers refer to [design.md](design.md).
+
+## Phase 0: Skeleton
+
+The plumbing every later phase stands on. No stories yet.
+
+- Cargo workspace with the crates from §18.
+- `tn-core` types: ids, `Event`, `StateOp`, `Intent`, `Perception`, world time,
+  and the state fold.
+- `tn-store` on SQLite: append events, read a branch, snapshots, the
+  `PerspectiveStore` query.
+- `tn-llm`: the neutral request format, Anthropic and OpenAI-compatible
+  adapters with tool calling, the gateway with budgets, rate limits, and call
+  logging.
+- `torment.toml` config loading (§14.2, §15.1).
+- A mock backend and `ScriptedMind`, so the engine can be tested without
+  spending anything.
+
+**Done when** a test can append events, fold state, query a perspective, and
+make a real call through each adapter that is logged and counted against a
+budget, and the call is refused once the budget is spent.
+
+## Phase 1: First milestone, "The Amulet"
+
+The smallest thing that is recognizably the engine. A hand-built world, a few
+agents with conflicting goals, and a way to read what happened.
+
+**World** (a TOML file, imported as events):
+
+- 5 or 6 rooms with a couple of loops in the graph. For example: a village
+  square, a tavern, a cellar under the tavern, a shrine, a forest path, and a
+  hilltop tower. The cellar and the forest path both reach the tower, so there
+  is more than one route.
+- 4 to 6 items, one of which is the amulet, hidden in the cellar inside a
+  locked chest. A key is somewhere else.
+- 1 or 2 NPCs (the innkeeper, a shrine keeper) voiced by location agents.
+
+**Characters**: 2 or 3 player agents, each with its own loop and configurable
+model.
+
+- Mara wants the amulet, to bring it to the tower.
+- Tobin was hired to stop anyone from leaving the village with it.
+- Optionally a third with an unrelated goal (deliver a letter to the shrine) to
+  check that bystanders behave.
+
+**Engine pieces in scope**:
+
+- World-clock scheduler with beats and simultaneous resolution (§5). Interrupts
+  can be the simple version: being addressed or attacked wakes you.
+- Perception with default rules: room-local sight and sound, whispers, shouts
+  heard in adjacent rooms (§6.1). Recognition by appearance can wait.
+- Player loop with private tools (`think`, `note_write`, `note_search`) and
+  world tools (`say`, `act`, `move`, `take`, `drop`, `give`, `use`, `wait`)
+  (§7.3). Memory is a recent window plus a rolling summary; no embeddings yet.
+- Location agent voicing NPCs (§7.4).
+- Resolver with the deterministic fast path and the LLM path. Narrative
+  ruleset only; no dice yet (§8).
+- Watchers with structured filters only: "Mara is in the tower holding the
+  amulet" ends the scenario (§11).
+- Budget caps on everything, and a per-run cap the CLI requires.
+
+**UI**: the log browser (§16, view 1) plus simple character and location pages.
+
+- Filter by character, location, kind, and time.
+- Expand any event into who perceived it and the text they got.
+- Open the LLM call behind any event, with prompt, response, tokens and cost.
+- Live updates over a WebSocket while a run is going.
+
+**CLI**: `tn import world.toml`, `tn run --until-scenario-end --max-usd 2`,
+`tn serve`.
+
+**Done when**:
+
+- The scenario runs to completion (or to its cap) without a human.
+- No character's prompt ever contains another character's thoughts, notes or
+  goals. A test asserts this by scanning every logged prompt for known private
+  strings.
+- Every event can be traced in the UI to the call that produced it.
+- Running the same scenario on two different models, one per character, works.
+
+**What we learn from it**: whether the turn structure produces coherent
+behaviour, what a run costs, how often the resolver is needed, and where agents
+get stuck. Those numbers tune everything after.
+
+## Phase 2: Stories
+
+- Narrator: scene segmentation, per-character prose, style settings, render
+  cache (§10).
+- Story reader in the UI with perspective switching by world time, and "behind
+  the curtain" from any paragraph.
+- Memory consolidation and retrieval with embeddings (§7.3, §9.5).
+- Appearance rendering from equipment (§7.2), recognition by appearance (§6.1).
+- In-world message channels (§7.3).
+
+## Phase 3: Branches and human levers
+
+- Forking, edit-and-resume, inject (§4.4).
+- Branch tree view.
+- Whisper, inject, set goals, promote/demote, change a character's model (§13).
+- Possession: `HumanMind`, so you can play a character from the UI.
+- Manual mode with lookahead: simulate only until N pages ahead of the reader
+  (§15.3).
+
+## Phase 4: A growing world
+
+- Coordinates, regions and region summaries (§9.1).
+- Stubs and on-demand location generation with the two-pass worldbuilder (§9.3).
+- Lore facts with retrieval (§9.4).
+- Stub merging and the cartographer pass, for a dense graph.
+- Prefetching stubs near active characters with spare budget.
+- Map view.
+
+## Phase 5: Rules, magic and progression
+
+- Ruleset plugins (§8.2), dice as a resolver tool with a per-world policy.
+- Rules documents with retrieval, wiki tools with an allowlist and cache,
+  precedent log (§8.3).
+- Review step for big rulings.
+- Watchers with LLM judges, quests, achievements, XP, sheet changes as rewards
+  (§11).
+
+## Phase 6: The world beyond the players
+
+- Factions on a coarse clock with offscreen events (§12.1).
+- The director (§12.2).
+- Attention-weighted scheduling across several branches (§15.3).
+- In-world time travel as a character power (§4.4).
+- External tools and MCP servers for chosen characters (§7.3).
+
+## Phase 7: Federation
+
+- Signed server identity, character bundles, portal exits, `RemoteMind` (§17).
+- Remote perceptions written into the home akashic record.
+- Publishing and subscribing to stories.
+
+## Later
+
+- Training-data export from the log (prompts, outcomes, renders, reader stars).
+- Pacing mode tied to the wall clock, for watching live.
+- Postgres store for hosting.
