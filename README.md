@@ -10,7 +10,7 @@ branched.
 
 ## Status
 
-Phase 1 (the engine) runs the first scenario, [worlds/amulet.toml](worlds/amulet.toml), from the command line, and `tn serve` browses the log in a web page that updates live.
+Phase 1 (the engine) runs the first scenario, [worlds/amulet.toml](worlds/amulet.toml), from the command line, and `tn serve` browses the log in a web page that updates live. Phase 2 has begun: the narrator renders any character's experience as prose, and the web UI has a story reader.
 
 | Crate | What it does |
 | --- | --- |
@@ -19,6 +19,7 @@ Phase 1 (the engine) runs the first scenario, [worlds/amulet.toml](worlds/amulet
 | `tn-llm` | Provider-neutral requests, Anthropic and OpenAI-compatible adapters, the metered gateway (budgets, rate limits, retries, logging) |
 | `tn-world` | World files (TOML): places, exits, items, characters, watchers; import into the store |
 | `tn-sim` | Minds (LLM agent loop, NPCs, scripted), the resolver, perception rules, and the scheduler |
+| `tn-story` | Scene segmentation of a character's perspective, the narrator, and the render cache |
 | `tn-web` | Read-only web log browser: filters, character views, per-event perceptions, LLM call drill-down, live updates |
 | `tn` | The command line |
 
@@ -37,8 +38,13 @@ export ANTHROPIC_API_KEY=...          # or whatever variables your backends name
 ./target/release/tn run --world "The Amulet" --max-usd 2 --minds   # --max-beats N, --minutes N
 ./target/release/tn log --world "The Amulet" --character mara      # what Mara experienced
 ./target/release/tn log --world "The Amulet" --all                 # everything, hidden truths included
-./target/release/tn serve                                          # log browser at http://127.0.0.1:8080/
+./target/release/tn story --world "The Amulet" --character mara --render --max-usd 1   # narrate Mara's story
+./target/release/tn serve                                          # log browser and story reader at http://127.0.0.1:8080/
 ```
+
+`tn run` and `tn story --render` require `--max-usd`. Narration style (person, tense,
+interiority, a style guide) and your own content profile live under `[story]` in
+`torment.toml`; the world's `tone` is its content profile.
 
 `tn run` requires `--max-usd`. It stops when a watcher ends the scenario, the
 cap or a budget is hit, or a beat or world-time limit is reached; running again

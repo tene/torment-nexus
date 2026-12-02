@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/tn-core", "crates/tn-store", "crates/tn-llm", "crates/tn-world", "crates/tn-sim", "crates/tn-web", "crates/tn"]
+members = ["crates/tn-core", "crates/tn-store", "crates/tn-llm", "crates/tn-world", "crates/tn-sim", "crates/tn-story", "crates/tn-web", "crates/tn"]
 
 [workspace.package]
 edition = "2024"
@@ -15,6 +15,7 @@ tn-llm = { path = "crates/tn-llm" }
 tn-sim = { path = "crates/tn-sim" }
 tn-world = { path = "crates/tn-world" }
 tn-web = { path = "crates/tn-web" }
+tn-story = { path = "crates/tn-story" }
 
 anyhow = "1"
 axum = "0.8"

@@ -103,6 +103,33 @@ enum Cmd {
         #[arg(long, default_value = "127.0.0.1:8080")]
         addr: String,
     },
+    /// Print a character's story. With --render, narrate scenes not yet rendered.
+    Story {
+        #[arg(long)]
+        world: String,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        character: String,
+        /// Narrate missing scenes (costs money; needs --max-usd).
+        #[arg(long)]
+        render: bool,
+        /// Spend cap for rendering, in US dollars.
+        #[arg(long)]
+        max_usd: Option<f64>,
+        /// Render at most this many new scenes.
+        #[arg(long, default_value_t = 20)]
+        max_scenes: usize,
+        /// first or third (default from [story] in torment.toml).
+        #[arg(long)]
+        person: Option<String>,
+        /// past or present.
+        #[arg(long)]
+        tense: Option<String>,
+        /// low, medium or high.
+        #[arg(long)]
+        interiority: Option<String>,
+    },
     /// Print a branch's events, or everything one character experienced.
     Log {
         #[arg(long)]
@@ -329,6 +356,98 @@ async fn main() -> Result<()> {
             axum::serve(listener, tn_web::router(store)).await?;
             Ok(())
         }
+        Cmd::Story {
+            world,
+            branch,
+            character,
+            render,
+            max_usd,
+            max_scenes,
+            person,
+            tense,
+            interiority,
+        } => {
+            let (w, b) = show::find_branch(&store, &world, branch.as_deref()).await?;
+            let wf = tn_world::load_definition(&store, w.id).await?;
+            let names = show::Names::load(&store, b.id).await?;
+            let who = names
+                .find(&character)
+                .with_context(|| format!("no character {character:?}"))?;
+            let mut style = cfg.story.style.clone();
+            if let Some(p) = pick(person)? {
+                style.person = p;
+            }
+            if let Some(t) = pick(tense)? {
+                style.tense = t;
+            }
+            if let Some(i) = pick(interiority)? {
+                style.interiority = i;
+            }
+            let profile = [wf.world.tone.trim(), cfg.story.content.trim()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let narrator = if render {
+                let usd = max_usd.context("--render needs --max-usd")?;
+                if usd.is_nan() || usd <= 0.0 {
+                    bail!("--max-usd must be positive");
+                }
+                let gw = Arc::new(Gateway::from_config(&cfg.llm, Arc::new(store.clone())).await?);
+                let run = ulid::Ulid::new().to_string();
+                gw.add_cap(Cap {
+                    scope: format!("run:{run}"),
+                    period: Period::Total,
+                    usd,
+                })?;
+                let ctx = CallContext::default()
+                    .world(w.id.to_string())
+                    .branch(b.id.to_string())
+                    .actor(who.to_string())
+                    .run(run);
+                Some(tn_story::Narrator::new(gw, ctx))
+            } else {
+                None
+            };
+            let scenes = tn_story::story(
+                &store,
+                narrator.as_ref(),
+                b.id,
+                &who,
+                &style,
+                &profile,
+                max_scenes,
+            )
+            .await?;
+            for s in &scenes {
+                let place = s
+                    .scene
+                    .location
+                    .as_ref()
+                    .map(|l| names.of(l))
+                    .unwrap_or_default();
+                println!(
+                    "\n## Scene {} · {} · {}\n",
+                    s.scene.index + 1,
+                    s.scene.start(),
+                    place
+                );
+                match &s.render {
+                    Some(r) => {
+                        for p in &r.paragraphs {
+                            println!("{}\n", p.text);
+                        }
+                    }
+                    None => {
+                        println!("(not rendered yet: run with --render --max-usd ...)");
+                        for item in &s.scene.items {
+                            println!("  {} {}", item.time, item.line());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
         Cmd::Log {
             world,
             branch,
@@ -350,6 +469,15 @@ async fn main() -> Result<()> {
             }
         }
     }
+}
+
+/// Parse a style flag such as `--tense present`.
+fn pick<T: serde::de::DeserializeOwned>(v: Option<String>) -> Result<Option<T>> {
+    v.map(|v| {
+        serde_json::from_value(serde_json::Value::String(v.to_lowercase()))
+            .with_context(|| format!("unknown style value {v:?}"))
+    })
+    .transpose()
 }
 
 fn check(cfg: &TormentConfig) -> Result<()> {

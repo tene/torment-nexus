@@ -9,6 +9,7 @@
 
 mod calls;
 mod perspective;
+mod renders;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -26,6 +27,7 @@ use tn_core::{
 };
 
 pub use perspective::Perspective;
+pub use renders::{Paragraph, Render};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -97,7 +99,7 @@ pub(crate) fn from_json<T: DeserializeOwned>(s: &str) -> Result<T> {
     Ok(serde_json::from_str(s)?)
 }
 
-fn parse_id<T: FromStr>(s: &str) -> Result<T> {
+pub(crate) fn parse_id<T: FromStr>(s: &str) -> Result<T> {
     s.parse()
         .map_err(|_| StoreError::Decode(format!("bad id {s:?}")))
 }

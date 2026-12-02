@@ -2158,6 +2158,7 @@ dependencies = [
  "tn-llm",
  "tn-sim",
  "tn-store",
+ "tn-story",
  "tn-web",
  "tn-world",
  "tokio",
@@ -2230,6 +2231,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tn-story"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tn-core",
+ "tn-llm",
+ "tn-store",
+ "tn-world",
+ "tokio",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "tn-web"
 version = "0.1.0"
 dependencies = [
@@ -2240,6 +2257,7 @@ dependencies = [
  "tn-core",
  "tn-llm",
  "tn-store",
+ "tn-story",
  "tn-world",
  "tokio",
  "tower",

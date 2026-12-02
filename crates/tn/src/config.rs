@@ -12,8 +12,19 @@ pub const EXAMPLE: &str = include_str!("../../../torment.example.toml");
 pub struct TormentConfig {
     #[serde(default = "default_db")]
     pub database: PathBuf,
+    #[serde(default)]
+    pub story: StoryConfig,
     #[serde(flatten)]
     pub llm: LlmConfig,
+}
+
+/// Narration defaults: the style, plus the reader's content profile.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct StoryConfig {
+    #[serde(flatten)]
+    pub style: tn_story::Style,
+    pub content: String,
 }
 
 fn default_db() -> PathBuf {
@@ -53,6 +64,7 @@ mod tests {
         assert_eq!(cfg.llm.budget.monthly_usd, 300.0);
         assert_eq!(cfg.llm.roles["ask"], "fast");
         assert_eq!(cfg.database, PathBuf::from("torment.db"));
+        assert_eq!(cfg.story.style, tn_story::Style::default());
     }
 
     #[test]
