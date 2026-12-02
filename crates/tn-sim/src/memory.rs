@@ -6,8 +6,7 @@
 //! everything else. Older entries can then be recalled by semantic search over
 //! embeddings, cached by content.
 
-use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tn_core::{EventKind, LlmCallId, MetaEvent};
 use tn_llm::{CallContext, CompletionRequest, Gateway, ToolDef};
 use tn_store::{Perspective, text_hash};
@@ -96,13 +95,6 @@ fn remember_tool() -> ToolDef {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct Remembered {
-    summary: String,
-    #[serde(default)]
-    memories: Vec<String>,
-}
-
 /// Fold `entries` into a new summary. Returns the summary, durable memories, and
 /// the call. Uses the `summarize` role when configured, otherwise the mind's own
 /// role and profile (`ctx` and `profile`).
@@ -127,44 +119,68 @@ pub async fn reflect(
             lines.join("\n")
         ))
         .tool(remember_tool())
-        .max_tokens(1500);
+        .max_tokens(3000);
     let mut ctx = ctx.clone();
     if gateway.profile_for_role("summarize").is_some() {
         ctx.role = "summarize".into();
     } else if let Some(p) = profile {
         req = req.profile(p.to_owned());
     }
-    let out = gateway.complete(&ctx, &req).await?;
-    let call = LlmCallId(out.id);
-    let parsed = out
-        .response
-        .tool_uses()
-        .find(|(_, n, _)| *n == "remember")
-        .and_then(|(_, _, v)| serde_json::from_value::<Remembered>(v.clone()).ok());
-    Ok(match parsed {
-        Some(r) if !r.summary.trim().is_empty() => (
-            r.summary.trim().to_owned(),
-            r.memories
-                .into_iter()
-                .map(|m| m.trim().to_owned())
-                .filter(|m| !m.is_empty())
-                .take(3)
-                .collect(),
-            call,
-        ),
-        // Weak tool use: take the text as the summary.
-        _ => {
-            let text = out.response.text();
-            let text = text.trim();
-            if text.is_empty() {
-                return Err(SimError::Mind {
-                    character: who.into(),
-                    message: "reflection produced nothing".into(),
-                });
-            }
-            (text.to_owned(), Vec::new(), call)
+    // Models sometimes stringify arrays, run out of tokens, or answer with neither
+    // a usable call nor text; try twice before giving up until the next turn.
+    let mut last = String::new();
+    for _ in 0..2 {
+        let out = gateway.complete(&ctx, &req).await?;
+        let call = LlmCallId(out.id);
+        if let Some((summary, memories)) = out
+            .response
+            .tool_uses()
+            .find(|(_, n, _)| *n == "remember")
+            .and_then(|(_, _, v)| parse_remembered(v))
+        {
+            return Ok((summary, memories, call));
         }
+        // Weak tool use: take the text as the summary.
+        let text = out.response.text();
+        if !text.trim().is_empty() {
+            return Ok((text.trim().to_owned(), Vec::new(), call));
+        }
+        last = format!("{:?}", out.response.stop_reason);
+    }
+    Err(SimError::Mind {
+        character: who.into(),
+        message: format!("reflection produced nothing (stop reason {last})"),
     })
+}
+
+/// The summary and memories from a `remember` call, tolerating memories sent as
+/// one string or as a JSON array inside a string.
+fn parse_remembered(v: &Value) -> Option<(String, Vec<String>)> {
+    let summary = v.get("summary")?.as_str()?.trim().to_owned();
+    if summary.is_empty() {
+        return None;
+    }
+    let memories = match v.get("memories") {
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        Some(Value::String(s)) => match serde_json::from_str::<Vec<String>>(s.trim()) {
+            Ok(list) => list,
+            Err(_) => vec![s.clone()],
+        },
+        _ => Vec::new(),
+    };
+    Some((
+        summary,
+        memories
+            .into_iter()
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty())
+            .take(3)
+            .collect(),
+    ))
 }
 
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
@@ -249,6 +265,19 @@ pub async fn recall(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembered_tolerates_stringified_memories() {
+        let v = json!({"summary": " S ", "memories": "[\"a\", \"b\"]"});
+        assert_eq!(
+            parse_remembered(&v),
+            Some(("S".into(), vec!["a".into(), "b".into()]))
+        );
+        let v = json!({"summary": "S", "memories": "just one"});
+        assert_eq!(parse_remembered(&v).unwrap().1, vec!["just one".to_owned()]);
+        assert_eq!(parse_remembered(&json!({"summary": ""})), None);
+        assert_eq!(parse_remembered(&json!({"memories": []})), None);
+    }
 
     #[test]
     fn cosine_basics() {
