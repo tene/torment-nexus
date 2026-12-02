@@ -196,10 +196,13 @@ pub async fn recall(
     }
     let scores: Vec<f32> = match embed_profile {
         Some(profile) => {
+            let key = gateway
+                .embedding_key(profile)
+                .unwrap_or_else(|| profile.to_owned());
             let mut texts: Vec<String> = candidates.iter().map(|c| c.text.clone()).collect();
             texts.push(query.to_owned());
             let hashes: Vec<String> = texts.iter().map(|t| text_hash(t)).collect();
-            let mut cached = p.cached_embeddings(profile, &hashes).await?;
+            let mut cached = p.cached_embeddings(&key, &hashes).await?;
             let missing: Vec<usize> = (0..texts.len())
                 .filter(|i| !cached.contains_key(&hashes[*i]))
                 .collect();
@@ -211,7 +214,7 @@ pub async fn recall(
                     .zip(vecs)
                     .map(|(i, v)| (hashes[*i].clone(), v))
                     .collect();
-                p.put_embeddings(profile, &fresh).await?;
+                p.put_embeddings(&key, &fresh).await?;
                 cached.extend(fresh);
             }
             let q = &cached[hashes.last().expect("query")];

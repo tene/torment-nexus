@@ -336,6 +336,14 @@ impl Gateway {
         })
     }
 
+    /// A stable name for what a profile's embeddings come from (backend and
+    /// model), so cached vectors are never mixed across models.
+    pub fn embedding_key(&self, profile: &str) -> Option<String> {
+        self.models
+            .get(profile)
+            .map(|p| format!("{}/{}", p.backend, p.model))
+    }
+
     /// Embed texts with the given profile. Not budgeted or logged yet: nothing uses
     /// embeddings until phase 2, and their cost is tiny next to completions.
     pub async fn embed(&self, profile: &str, inputs: &[String]) -> Result<Vec<Vec<f32>>, LlmError> {
