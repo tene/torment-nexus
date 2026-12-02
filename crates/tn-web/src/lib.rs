@@ -723,8 +723,13 @@ async fn story_page(
                         }
                     }
                     body.push_str(&format!(
-                        "<p class=prose>{}</p><details class=curtain><summary>behind the curtain</summary><table class=log><tbody>{curtain}</tbody></table>{}</details>",
-                        esc(&p.text),
+                        "{}<details class=curtain><summary>behind the curtain</summary><table class=log><tbody>{curtain}</tbody></table>{}</details>",
+                        p.text
+                            .split("\n\n")
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                            .map(|t| format!("<p class=prose>{}</p>", esc(t)))
+                            .collect::<String>(),
                         r.call.map(|c| format!("<p class=muted>Narrated by <a href='/call/{c}'>this call</a>.</p>")).unwrap_or_default()
                     ));
                 }

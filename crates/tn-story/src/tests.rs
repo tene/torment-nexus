@@ -216,3 +216,85 @@ async fn renders_scenes_privately_caches_and_reuses_across_forks() {
         .unwrap();
     assert!(unrendered.iter().all(|x| x.render.is_none()));
 }
+
+fn scene_of(n: usize) -> Scene {
+    Scene {
+        index: 0,
+        location: None,
+        items: (1..=n as u64)
+            .map(|seq| Item {
+                seq,
+                time: WorldTime(0),
+                event: EventId::new(),
+                kind: ItemKind::Thought(format!("t{seq}")),
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn tolerates_split_and_unlinked_paragraphs() {
+    let scene = scene_of(6);
+    let ev = |i: usize| scene.items[i - 1].event;
+    let resp = MockBackend::tool_call(
+        "write_scene",
+        json!({"paragraphs": [
+            {"text": "One.", "items": [1, 2]},
+            {"text": "Two, missing its items."},
+            {"text": "Three, split from its items."},
+            {"items": [5]},
+            {"text": "Four, with none.", "items": []}
+        ]}),
+    );
+    let (ps, fell_back) = narrator::paragraphs_from(&resp, &scene);
+    assert!(!fell_back);
+    let got: Vec<(&str, Vec<EventId>)> = ps
+        .iter()
+        .map(|p| (p.text.as_str(), p.events.clone()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("One.", vec![ev(1), ev(2)]),
+            ("Two, missing its items.", vec![ev(3), ev(4)]),
+            ("Three, split from its items.", vec![ev(5)]),
+            ("Four, with none.", vec![ev(6)]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn empty_prose_is_not_cached() {
+    let store = Store::open_in_memory().await.unwrap();
+    let wf = tn_world::WorldFile::parse(include_str!("../../../worlds/amulet.toml")).unwrap();
+    let (_, main) = tn_world::import(&store, &wf).await.unwrap();
+    say(&store, main.id, wf.start_time().0, "Hello.").await;
+    let cfg: LlmConfig = toml::from_str(CONFIG).unwrap();
+    let mock = Arc::new(MockBackend::with_handler("mock", |_| {
+        Ok(MockBackend::tool_call(
+            "write_scene",
+            json!({"paragraphs": []}),
+        ))
+    }));
+    let mut b: HashMap<String, Arc<dyn LlmBackend>> = HashMap::new();
+    b.insert("mock".into(), mock.clone());
+    let gw = Arc::new(
+        Gateway::with_backends(&cfg, b, Arc::new(MemorySink::default()))
+            .await
+            .unwrap(),
+    );
+    let n = Narrator::new(gw, CallContext::default());
+    let s = story(
+        &store,
+        Some(&n),
+        main.id,
+        &"mara".into(),
+        &Style::default(),
+        "",
+        5,
+    )
+    .await
+    .unwrap();
+    assert!(s[0].render.is_none());
+    assert_eq!(mock.requests.lock().unwrap().len(), 2, "one retry");
+}

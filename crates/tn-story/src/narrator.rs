@@ -60,7 +60,7 @@ pub struct Style {
 
 /// Bump when the narrator prompt changes enough that old renders should not be
 /// reused.
-const PROMPT_VERSION: u32 = 1;
+const PROMPT_VERSION: u32 = 2;
 
 /// A stable key for a style and content profile, for the render cache.
 pub fn style_key(style: &Style, profile: &str) -> String {
@@ -108,6 +108,7 @@ struct Written {
 
 #[derive(Debug, Deserialize)]
 struct WrittenParagraph {
+    #[serde(default)]
     text: String,
     #[serde(default)]
     items: Vec<Value>,
@@ -169,6 +170,10 @@ impl Narrator {
              Rules:\n\
              - Use only what is in the numbered items: what {name} perceived, did, thought and wrote. Don't add events, \
              dialogue, or knowledge {name} doesn't have, and don't reveal what others think.\n\
+             - Never write speech that isn't in the items: if nobody answered, nobody answered. Never have anyone open, lock, \
+             move, eat, drink or handle anything the items don't show, and don't add people or objects that aren't mentioned.\n\
+             - No invented backstory or memories for anyone. Keep places as described (doors, directions, furniture).\n\
+             - Cover every item, in order, and keep the prose in proportion: a glance or a repeated look is a clause, not a paragraph.\n\
              - Keep spoken words as given. Things perceived only partly stay partial (a whisper not overheard stays unheard).\n\
              - A voice from outside the story is not {name}'s own thought; leave it out unless {name} reacts to it.\n\
              - Continue smoothly from the previous prose, without repeating it.\n\
@@ -235,52 +240,100 @@ impl Narrator {
             scene.last_seq(),
         );
         render.call = Some(out.id);
-        let all_events: Vec<_> = scene.items.iter().map(|i| i.event).collect();
-        let written = out
-            .response
-            .tool_uses()
-            .find(|(_, n, _)| *n == "write_scene")
-            .and_then(|(_, _, input)| {
-                serde_json::from_value::<Written>(unstring(input.clone())).ok()
-            });
-        render.paragraphs = match written {
-            Some(w) => w
-                .paragraphs
-                .into_iter()
-                .filter(|p| !p.text.trim().is_empty())
-                .map(|p| {
-                    let mut events: Vec<_> = p
-                        .items
-                        .iter()
-                        .filter_map(|v| {
-                            v.as_u64()
-                                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
-                        })
-                        .filter_map(|n| scene.items.get((n as usize).checked_sub(1)?))
-                        .map(|i| i.event)
-                        .collect();
-                    events.dedup();
-                    Paragraph {
-                        text: p.text.trim().to_owned(),
-                        events,
-                    }
-                })
-                .collect(),
-            // No usable tool call: take plain text, split at blank lines.
-            None => out
-                .response
-                .text()
-                .split("\n\n")
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map(|t| Paragraph {
-                    text: t.to_owned(),
-                    events: all_events.clone(),
-                })
-                .collect(),
-        };
+        let (paragraphs, fell_back) = paragraphs_from(&out.response, scene);
+        if fell_back {
+            tracing::warn!(call = %out.id, "narrator did not call write_scene; using its plain text");
+        }
+        render.paragraphs = paragraphs;
         Ok(render)
     }
+}
+
+fn item_index(v: &Value, len: usize) -> Option<usize> {
+    let n = v
+        .as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))?;
+    let i = (n as usize).checked_sub(1)?;
+    (i < len).then_some(i)
+}
+
+/// Turn the narrator's reply into paragraphs linked to events, tolerating what
+/// smaller models do: a paragraph split into a text-only and an items-only half,
+/// paragraphs without item numbers, or no tool call at all. Returns whether the
+/// plain-text fallback was used.
+pub(crate) fn paragraphs_from(
+    resp: &tn_llm::CompletionResponse,
+    scene: &Scene,
+) -> (Vec<Paragraph>, bool) {
+    let len = scene.items.len();
+    let written = resp
+        .tool_uses()
+        .find(|(_, n, _)| *n == "write_scene")
+        .and_then(|(_, _, input)| serde_json::from_value::<Written>(unstring(input.clone())).ok());
+    let Some(w) = written else {
+        let all: Vec<_> = scene.items.iter().map(|i| i.event).collect();
+        let ps = resp
+            .text()
+            .split("\n\n")
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| Paragraph {
+                text: t.to_owned(),
+                events: all.clone(),
+            })
+            .collect();
+        return (ps, true);
+    };
+
+    // (text, item indices or None when the model gave none)
+    let mut raw: Vec<(String, Option<Vec<usize>>)> = Vec::new();
+    let mut carry: Vec<usize> = Vec::new();
+    for p in w.paragraphs {
+        let items: Vec<usize> = p.items.iter().filter_map(|v| item_index(v, len)).collect();
+        let text = p.text.trim().to_owned();
+        if text.is_empty() {
+            // Items without text belong to the paragraph before (or the next one).
+            match raw.last_mut() {
+                Some((_, Some(prev))) => prev.extend(items),
+                Some((_, slot @ None)) => *slot = Some(items),
+                None => carry.extend(items),
+            }
+            continue;
+        }
+        let mut items = std::mem::take(&mut carry)
+            .into_iter()
+            .chain(items)
+            .collect::<Vec<_>>();
+        items.sort_unstable();
+        items.dedup();
+        raw.push((text, (!items.is_empty()).then_some(items)));
+    }
+    // A paragraph without items covers the items between its neighbours'.
+    let mut out = Vec::new();
+    for i in 0..raw.len() {
+        let items = match &raw[i].1 {
+            Some(v) => v.clone(),
+            None => {
+                let after = raw[..i]
+                    .iter()
+                    .filter_map(|(_, v)| v.as_ref()?.iter().max())
+                    .max()
+                    .map_or(0, |m| m + 1);
+                let before = raw[i + 1..]
+                    .iter()
+                    .filter_map(|(_, v)| v.as_ref()?.iter().min())
+                    .min()
+                    .copied()
+                    .unwrap_or(len);
+                (after..before.max(after)).collect()
+            }
+        };
+        out.push(Paragraph {
+            text: raw[i].0.clone(),
+            events: items.iter().map(|&j| scene.items[j].event).collect(),
+        });
+    }
+    (out, false)
 }
 
 /// Text of the last few paragraphs, for continuity.
@@ -333,12 +386,21 @@ pub async fn story(
             && rendered < max_new
             && let Some(n) = narrator
         {
-            let r = n
-                .render_scene(branch, &me, &state, &scene, &previous, style, profile)
-                .await?;
-            store.put_render(&r).await?;
+            // An empty render is never cached: try twice, then leave the scene
+            // unrendered so a later run tries again.
+            for attempt in 0..2 {
+                let r = n
+                    .render_scene(branch, &me, &state, &scene, &previous, style, profile)
+                    .await?;
+                if r.paragraphs.is_empty() {
+                    tracing::warn!(attempt, scene = scene.index, call = ?r.call, "narrator returned no prose");
+                    continue;
+                }
+                store.put_render(&r).await?;
+                render = Some(r);
+                break;
+            }
             rendered += 1;
-            render = Some(r);
         }
         previous = render.as_ref().map(|r| tail(r, 3)).unwrap_or_default();
         out.push(StoryScene { scene, render });
