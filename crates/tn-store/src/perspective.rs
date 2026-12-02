@@ -77,6 +77,20 @@ impl Perspective {
         rows.iter().map(event_from_row).collect()
     }
 
+    /// Cached embeddings, keyed by text hash. The cache is content-addressed, so
+    /// it only returns vectors for texts the caller already has.
+    pub async fn cached_embeddings(
+        &self,
+        model: &str,
+        hashes: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<f32>>> {
+        self.store.cached_embeddings(model, hashes).await
+    }
+
+    pub async fn put_embeddings(&self, model: &str, items: &[(String, Vec<f32>)]) -> Result<()> {
+        self.store.put_embeddings(model, items).await
+    }
+
     /// The character's own entity: name, sheet, goals, equipment.
     pub async fn own_entity(&self) -> Result<Option<Entity>> {
         let state = self.store.state_at(self.branch, self.up_to).await?;

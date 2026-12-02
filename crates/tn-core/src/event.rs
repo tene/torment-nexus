@@ -87,6 +87,13 @@ pub enum EventKind {
         title: String,
         body: String,
     },
+    /// Consolidated memory (design §7.3): a rolling summary of everything up to
+    /// `through_seq`, or one durable memory worth keeping.
+    Memory {
+        text: String,
+        through_seq: u64,
+        summary: bool,
+    },
     /// A post to an in-world channel.
     Message {
         channel: EntityId,
@@ -134,6 +141,7 @@ impl EventKind {
             EventKind::Intent(_) => "intent",
             EventKind::Thought { .. } => "thought",
             EventKind::Note { .. } => "note",
+            EventKind::Memory { .. } => "memory",
             EventKind::Message { .. } => "message",
             EventKind::Outcome { .. } => "outcome",
             EventKind::Speech { .. } => "speech",

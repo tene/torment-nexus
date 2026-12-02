@@ -228,6 +228,11 @@ impl Gateway {
     }
 
     /// The profile a call would use: the request's override, else the role's default.
+    /// The profile a role maps to, if any.
+    pub fn profile_for_role(&self, role: &str) -> Option<&str> {
+        self.roles.get(role).map(String::as_str)
+    }
+
     pub fn resolve_profile(
         &self,
         ctx: &CallContext,

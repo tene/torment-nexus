@@ -254,6 +254,12 @@ fn event_text(ev: &Event, n: &Names) -> String {
         }
         EventKind::Thought { text } => esc(&format!("thinks: {text}")),
         EventKind::Note { title, body } => esc(&format!("notes \"{title}\": {body}")),
+        EventKind::Memory {
+            text,
+            summary: true,
+            ..
+        } => esc(&format!("sums up their memories: {text}")),
+        EventKind::Memory { text, .. } => esc(&format!("remembers: {text}")),
         EventKind::Intent(i) => esc(&format!("intends: {}", intent_text(i))),
         EventKind::LoreFact(f) => esc(&format!("Lore: {}", f.text)),
         EventKind::StateChange(ops) => {

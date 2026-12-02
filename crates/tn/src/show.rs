@@ -142,6 +142,12 @@ pub fn event_line(ev: &Event, n: &Names, all: bool) -> Option<String> {
         }
         EventKind::Thought { text } if all => format!("  ({who} thinks: {text})"),
         EventKind::Note { title, body } if all => format!("  ({who} notes \"{title}\": {body})"),
+        EventKind::Memory {
+            text,
+            summary: true,
+            ..
+        } if all => format!("  ({who} sums up their memories: {text})"),
+        EventKind::Memory { text, .. } if all => format!("  ({who} remembers: {text})"),
         EventKind::Intent(i) if all => format!("  ({who} intends to {})", intent_text(i, n)),
         EventKind::LoreFact(f) if all => format!("  [lore: {}]", f.text),
         EventKind::StateChange(ops) if all => format!("  [state: {} change(s)]", ops.len()),

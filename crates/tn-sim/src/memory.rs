@@ -1,0 +1,256 @@
+//! Long-term memory for minds (design §7.3, §9.5).
+//!
+//! A mind's transcript grows with every perception. Every so often a reflection
+//! pass folds older entries into a rolling summary plus a few durable memories,
+//! both written as the character's own private events so they branch with
+//! everything else. Older entries can then be recalled by semantic search over
+//! embeddings, cached by content.
+
+use serde::Deserialize;
+use serde_json::json;
+use tn_core::{EventKind, LlmCallId, MetaEvent};
+use tn_llm::{CallContext, CompletionRequest, Gateway, ToolDef};
+use tn_store::{Perspective, text_hash};
+
+use crate::SimError;
+
+/// One line of what a character remembers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub seq: u64,
+    pub text: String,
+}
+
+/// The character's consolidated memory so far.
+#[derive(Clone, Debug, Default)]
+pub struct Consolidated {
+    pub summary: Option<String>,
+    /// Entries up to this seq are covered by the summary.
+    pub through_seq: u64,
+    pub durable: Vec<Entry>,
+}
+
+/// Everything the character perceived and privately recorded, oldest first,
+/// plus what has been consolidated.
+pub async fn load(p: &Perspective) -> Result<(Vec<Entry>, Consolidated), SimError> {
+    let mut entries: Vec<(u64, u8, String)> = Vec::new();
+    for x in p.perceptions(0).await? {
+        entries.push((x.seq, 1, format!("[{}] {}", x.world_time, x.text)));
+    }
+    let mut mem = Consolidated::default();
+    for e in p.private_events(0).await? {
+        let line = match &e.kind {
+            EventKind::Thought { text } => format!("(You thought: {text})"),
+            EventKind::Note { title, body } => format!("(You wrote a note, \"{title}\": {body})"),
+            EventKind::Meta(MetaEvent::Whisper { text, .. }) => {
+                format!("[From outside the story, not your own thought: {text}]")
+            }
+            EventKind::Memory {
+                text,
+                through_seq,
+                summary: true,
+            } => {
+                if *through_seq >= mem.through_seq {
+                    mem.summary = Some(text.clone());
+                    mem.through_seq = *through_seq;
+                }
+                continue;
+            }
+            EventKind::Memory {
+                text,
+                summary: false,
+                ..
+            } => {
+                mem.durable.push(Entry {
+                    seq: e.seq,
+                    text: format!("(A memory: {text})"),
+                });
+                continue;
+            }
+            _ => continue,
+        };
+        entries.push((e.seq, 0, line));
+    }
+    entries.sort_by_key(|(seq, order, _)| (*seq, *order));
+    Ok((
+        entries
+            .into_iter()
+            .map(|(seq, _, text)| Entry { seq, text })
+            .collect(),
+        mem,
+    ))
+}
+
+fn remember_tool() -> ToolDef {
+    ToolDef {
+        name: "remember".into(),
+        description: "Record the consolidated memory.".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string", "description": "The new rolling summary, in the second person (\"You arrived...\"), covering the old summary and the new entries. At most about 300 words. Keep names, places, promises, open questions and what you were trying to do."},
+                "memories": {"type": "array", "items": {"type": "string"}, "description": "0 to 3 specific things worth remembering word for word later (what someone said, where something is). One sentence each."}
+            },
+            "required": ["summary"]
+        }),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct Remembered {
+    summary: String,
+    #[serde(default)]
+    memories: Vec<String>,
+}
+
+/// Fold `entries` into a new summary. Returns the summary, durable memories, and
+/// the call. Uses the `summarize` role when configured, otherwise the mind's own
+/// role and profile (`ctx` and `profile`).
+pub async fn reflect(
+    gateway: &Gateway,
+    ctx: &CallContext,
+    profile: Option<&str>,
+    who: &str,
+    previous: Option<&str>,
+    entries: &[Entry],
+) -> Result<(String, Vec<String>, LlmCallId), SimError> {
+    let lines: Vec<&str> = entries.iter().map(|e| e.text.as_str()).collect();
+    let mut req = CompletionRequest::new()
+        .system(format!(
+            "You keep the memory of {who}, a character in a story. Condense what they have experienced into a \
+             summary they will read later instead of the full record. Only include what they actually perceived, \
+             did, thought or wrote; never invent. Call remember once."
+        ))
+        .user(format!(
+            "Summary so far:\n{}\n\nNew entries to fold in:\n{}",
+            previous.unwrap_or("(none yet)"),
+            lines.join("\n")
+        ))
+        .tool(remember_tool())
+        .max_tokens(1500);
+    let mut ctx = ctx.clone();
+    if gateway.profile_for_role("summarize").is_some() {
+        ctx.role = "summarize".into();
+    } else if let Some(p) = profile {
+        req = req.profile(p.to_owned());
+    }
+    let out = gateway.complete(&ctx, &req).await?;
+    let call = LlmCallId(out.id);
+    let parsed = out
+        .response
+        .tool_uses()
+        .find(|(_, n, _)| *n == "remember")
+        .and_then(|(_, _, v)| serde_json::from_value::<Remembered>(v.clone()).ok());
+    Ok(match parsed {
+        Some(r) if !r.summary.trim().is_empty() => (
+            r.summary.trim().to_owned(),
+            r.memories
+                .into_iter()
+                .map(|m| m.trim().to_owned())
+                .filter(|m| !m.is_empty())
+                .take(3)
+                .collect(),
+            call,
+        ),
+        // Weak tool use: take the text as the summary.
+        _ => {
+            let text = out.response.text();
+            let text = text.trim();
+            if text.is_empty() {
+                return Err(SimError::Mind {
+                    character: who.into(),
+                    message: "reflection produced nothing".into(),
+                });
+            }
+            (text.to_owned(), Vec::new(), call)
+        }
+    })
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    let (mut dot, mut na, mut nb) = (0.0f32, 0.0f32, 0.0f32);
+    for (x, y) in a.iter().zip(b) {
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    if na == 0.0 || nb == 0.0 {
+        0.0
+    } else {
+        dot / (na.sqrt() * nb.sqrt())
+    }
+}
+
+/// The `k` candidates most similar to `query`, by embedding when a profile is
+/// given, otherwise by shared words. Results keep their original order.
+pub async fn recall(
+    gateway: &Gateway,
+    embed_profile: Option<&str>,
+    p: &Perspective,
+    query: &str,
+    candidates: &[Entry],
+    k: usize,
+) -> Result<Vec<Entry>, SimError> {
+    if candidates.is_empty() || k == 0 || query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let scores: Vec<f32> = match embed_profile {
+        Some(profile) => {
+            let mut texts: Vec<String> = candidates.iter().map(|c| c.text.clone()).collect();
+            texts.push(query.to_owned());
+            let hashes: Vec<String> = texts.iter().map(|t| text_hash(t)).collect();
+            let mut cached = p.cached_embeddings(profile, &hashes).await?;
+            let missing: Vec<usize> = (0..texts.len())
+                .filter(|i| !cached.contains_key(&hashes[*i]))
+                .collect();
+            for chunk in missing.chunks(64) {
+                let inputs: Vec<String> = chunk.iter().map(|i| texts[*i].clone()).collect();
+                let vecs = gateway.embed(profile, &inputs).await?;
+                let fresh: Vec<(String, Vec<f32>)> = chunk
+                    .iter()
+                    .zip(vecs)
+                    .map(|(i, v)| (hashes[*i].clone(), v))
+                    .collect();
+                p.put_embeddings(profile, &fresh).await?;
+                cached.extend(fresh);
+            }
+            let q = &cached[hashes.last().expect("query")];
+            candidates
+                .iter()
+                .zip(&hashes)
+                .map(|(_, h)| cosine(q, &cached[h]))
+                .collect()
+        }
+        None => {
+            let words = |s: &str| -> std::collections::HashSet<String> {
+                s.to_lowercase()
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| w.len() > 3)
+                    .map(str::to_owned)
+                    .collect()
+            };
+            let q = words(query);
+            candidates
+                .iter()
+                .map(|c| words(&c.text).intersection(&q).count() as f32)
+                .collect()
+        }
+    };
+    let mut idx: Vec<usize> = (0..candidates.len()).filter(|i| scores[*i] > 0.0).collect();
+    idx.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
+    idx.truncate(k);
+    idx.sort_unstable();
+    Ok(idx.into_iter().map(|i| candidates[i].clone()).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cosine_basics() {
+        assert!((cosine(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-6);
+        assert_eq!(cosine(&[1.0, 0.0], &[0.0, 1.0]), 0.0);
+        assert_eq!(cosine(&[0.0, 0.0], &[1.0, 0.0]), 0.0);
+    }
+}

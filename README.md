@@ -10,7 +10,7 @@ branched.
 
 ## Status
 
-Phase 1 (the engine) runs the first scenario, [worlds/amulet.toml](worlds/amulet.toml), from the command line, and `tn serve` browses the log in a web page that updates live. Phase 2 has begun: the narrator renders any character's experience as prose, and the web UI has a story reader.
+Phase 1 (the engine) runs the first scenario, [worlds/amulet.toml](worlds/amulet.toml), from the command line, and `tn serve` browses the log in a web page that updates live. Phase 2 has begun: the narrator renders any character's experience as prose, the web UI has a story reader, the referee can bring everyday objects into a scene, and characters keep long-term memory.
 
 | Crate | What it does |
 | --- | --- |
@@ -50,6 +50,13 @@ interiority, a style guide) and your own content profile live under `[story]` in
 cap or a budget is hit, or a beat or world-time limit is reached; running again
 continues from where it stopped. To run on a local model, point the `player`,
 `location` and `resolver` roles at an Ollama or other OpenAI-compatible profile.
+
+Long runs don't drown a character's prompt. Once enough has piled up, the
+`summarize` role folds older moments into a private summary and a few specific
+memories, and each turn recalls the older moments that bear on the present.
+Recall uses embeddings from the `embedding` role when one is configured (cached
+in the database), and shared words otherwise. Without a `summarize` role, a mind
+summarizes with its own model.
 
 `tn ask` uses the `ask` role, caps its own spend at $0.25 (`--max-usd`), and
 counts against the daily and monthly caps in `torment.toml` ($10 and $300 by
