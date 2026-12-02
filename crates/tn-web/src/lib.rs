@@ -234,6 +234,11 @@ fn event_text(ev: &Event, n: &Names) -> String {
                 volume_verb(*volume)
             ))
         }
+        EventKind::Message { channel, text } => esc(&format!(
+            "{} sends to {}: \"{text}\"",
+            ev.actor.as_ref().map(|a| n.of(a)).unwrap_or_default(),
+            n.of(channel)
+        )),
         EventKind::Outcome {
             summary,
             public_text,

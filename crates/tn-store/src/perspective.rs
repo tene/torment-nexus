@@ -97,6 +97,46 @@ impl Perspective {
         Ok(state.get(&self.character).cloned())
     }
 
+    /// In-world channels the character can use: listed members, or carrying an
+    /// item tied to the channel (its `channel` prop). Each comes with the name of
+    /// that item, if access comes from one.
+    pub async fn channels(&self) -> Result<Vec<(Entity, Option<String>)>> {
+        let state = self.store.state_at(self.branch, self.up_to).await?;
+        let me = &self.character;
+        let carried = |item: &Entity| {
+            let mut at = item.container.clone();
+            for _ in 0..16 {
+                match at {
+                    Some(c) if &c == me => return true,
+                    Some(c) => at = state.get(&c).and_then(|e| e.container.clone()),
+                    None => return false,
+                }
+            }
+            false
+        };
+        Ok(state
+            .entities
+            .values()
+            .filter(|e| e.kind == tn_core::EntityKind::Channel)
+            .filter_map(|ch| {
+                let member = ch
+                    .props
+                    .get("members")
+                    .and_then(|m| m.as_array())
+                    .is_some_and(|m| m.iter().any(|v| v.as_str() == Some(me.as_str())));
+                let token = state
+                    .entities
+                    .values()
+                    .find(|i| i.prop_str("channel") == Some(ch.id.as_str()) && carried(i));
+                match (member, token) {
+                    (true, _) => Some((ch.clone(), None)),
+                    (false, Some(t)) => Some((ch.clone(), Some(t.name.clone()))),
+                    _ => None,
+                }
+            })
+            .collect())
+    }
+
     /// Items the character is carrying directly.
     pub async fn inventory(&self) -> Result<Vec<Entity>> {
         let state = self.store.state_at(self.branch, self.up_to).await?;

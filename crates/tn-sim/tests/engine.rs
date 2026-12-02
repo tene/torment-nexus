@@ -69,6 +69,11 @@ name = "a red gem"
 description = "Glittering."
 in = "hall"
 
+[[channel]]
+id = "notes"
+name = "the porter's notes"
+members = ["alice", "nell"]
+
 [[watcher]]
 id = "gem_in_vault"
 description = "The gem reaches the vault."
@@ -135,6 +140,10 @@ fn script(actor: &str, turn: usize) -> (&'static str, Value) {
         ("alice", 3) => ("move", json!({"exit": "the vault door"})),
         ("bob", 1) => ("say", json!({"text": "Morning, Alice."})),
         ("nell", 1) => ("say", json!({"text": "Mind the floor."})),
+        ("nell", 2) => (
+            "message",
+            json!({"channel": "notes", "text": "Floor is wet."}),
+        ),
         _ => ("wait", json!({"minutes": 1})),
     }
 }
@@ -280,7 +289,21 @@ async fn scenario_runs_to_its_watcher_and_keeps_minds_private() {
             .any(|t| t == "A porter says: \"Mind the floor.\""),
         "{heard:#?}"
     );
-    assert!(heard.iter().all(|t| !t.contains("Nell")), "{heard:#?}");
+    // Posts are signed, not seen: Nell's note reaches Alice under Nell's name, and
+    // that is the only place her name appears.
+    assert!(
+        heard
+            .iter()
+            .any(|t| t == "[the porter's notes] Nell: \"Floor is wet.\""),
+        "{heard:#?}"
+    );
+    assert!(
+        heard
+            .iter()
+            .filter(|t| t.contains("Nell"))
+            .all(|t| t.starts_with("[the porter's notes]")),
+        "{heard:#?}"
+    );
 
     // The privacy guarantee: no mind's prompt contains another character's goals,
     // thoughts, or any hidden truth.

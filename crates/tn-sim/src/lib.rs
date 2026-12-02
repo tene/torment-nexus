@@ -2,6 +2,7 @@
 //! on them, perception rules decide who learns what, and the engine runs the
 //! world clock.
 
+pub mod channels;
 pub mod describe;
 pub mod engine;
 pub mod memory;
