@@ -1,0 +1,22 @@
+[package]
+name = "tn-web"
+description = "Read-only web browser for the akashic record, with live updates"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tn-core.workspace = true
+tn-llm.workspace = true
+tn-store.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+tn-world.workspace = true
+tower = { version = "0.5", features = ["util"] }

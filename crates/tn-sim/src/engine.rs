@@ -1,0 +1,625 @@
+//! The scheduler (design §7): a discrete-event world clock.
+//!
+//! Every character with a mind has a time it is next free. The engine picks the
+//! earliest; everyone due within the beat window acts in that beat. Actors at the
+//! same location are resolved together, so simultaneous actions are ruled as
+//! simultaneous. A perception that names a busy character, speaks to them or shouts
+//! wakes them early.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use futures::future::join_all;
+use tn_core::{
+    BranchId, EntityId, EntityKind, Event, EventDraft, EventId, EventKind, MetaEvent,
+    PerceptionDraft, Source, Visibility, WorldDuration, WorldState, WorldTime,
+};
+use tn_llm::{CallContext, Gateway, LlmError};
+use tn_store::{EventQuery, Store, StoreError};
+use tn_world::{MindKind, WorldFile};
+use tokio::sync::broadcast;
+
+use crate::describe::{look_around, name_of};
+use crate::mind::{LlmMind, Mind, MindConfig, SimError, TurnContext, TurnOutput};
+use crate::resolver::{Resolver, Submitted, failure, recent_line};
+
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    pub run_id: String,
+    /// Actors due within this much of the earliest act in the same beat.
+    pub beat_window: WorldDuration,
+    pub max_beats: Option<u64>,
+    /// Stop before the clock passes this time.
+    pub until: Option<WorldTime>,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            run_id: ulid::Ulid::new().to_string(),
+            beat_window: WorldDuration::secs(2),
+            max_beats: None,
+            until: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StopReason {
+    ScenarioEnd(String),
+    Budget(String),
+    MaxBeats,
+    Until,
+    NoActors,
+}
+
+/// Build an LLM mind for every character whose world-file mind is not `none`.
+pub fn llm_minds(
+    world: &WorldFile,
+    gateway: &Arc<Gateway>,
+    ctx: &CallContext,
+) -> BTreeMap<EntityId, Arc<dyn Mind>> {
+    let mut out: BTreeMap<EntityId, Arc<dyn Mind>> = BTreeMap::new();
+    for c in &world.characters {
+        let mut config = match c.mind {
+            MindKind::Player => MindConfig::player(&world.world.rules, &world.world.tone),
+            MindKind::Npc => MindConfig::npc(&world.world.rules, &world.world.tone),
+            MindKind::None => continue,
+        };
+        config.profile = c.model.clone();
+        let ctx = ctx.clone().actor(c.id.clone());
+        out.insert(
+            c.id.as_str().into(),
+            Arc::new(LlmMind::new(gateway.clone(), ctx, config)),
+        );
+    }
+    out
+}
+
+pub struct Engine {
+    store: Store,
+    branch: BranchId,
+    world: WorldFile,
+    minds: BTreeMap<EntityId, Arc<dyn Mind>>,
+    resolver: Resolver,
+    config: EngineConfig,
+    busy: BTreeMap<EntityId, WorldTime>,
+    last_seen: BTreeMap<EntityId, u64>,
+    now: WorldTime,
+    beats: u64,
+    events: broadcast::Sender<Event>,
+}
+
+fn budget_reason(e: &SimError) -> Option<String> {
+    match e {
+        SimError::Llm(err @ LlmError::BudgetExceeded { .. }) => Some(err.to_string()),
+        _ => None,
+    }
+}
+
+impl Engine {
+    /// Prepare to run `branch` from its head. The clock starts at the latest event's
+    /// time, and every character with a mind is due immediately.
+    pub async fn new(
+        store: Store,
+        branch: BranchId,
+        world: WorldFile,
+        minds: BTreeMap<EntityId, Arc<dyn Mind>>,
+        resolver: Resolver,
+        config: EngineConfig,
+    ) -> Result<Self, SimError> {
+        let head = store.head_seq(branch).await?;
+        let last = store
+            .events(
+                branch,
+                &EventQuery {
+                    after_seq: Some(head.saturating_sub(1)),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let now = last
+            .last()
+            .map(|e| e.world_time)
+            .unwrap_or_else(|| world.start_time())
+            .max(world.start_time());
+        let busy = minds.keys().map(|k| (k.clone(), now)).collect();
+        let (events, _) = broadcast::channel(1024);
+        Ok(Self {
+            store,
+            branch,
+            world,
+            minds,
+            resolver,
+            config,
+            busy,
+            last_seen: BTreeMap::new(),
+            now,
+            beats: 0,
+            events,
+        })
+    }
+
+    /// Every event the engine writes, as it writes it.
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+
+    pub fn now(&self) -> WorldTime {
+        self.now
+    }
+
+    /// Stop once the clock would pass `d` beyond the current time.
+    pub fn run_for(&mut self, d: WorldDuration) {
+        self.config.until = Some(self.now + d);
+    }
+
+    async fn write(
+        &self,
+        draft: EventDraft,
+        perceptions: Vec<PerceptionDraft>,
+    ) -> Result<Event, StoreError> {
+        let ev = self.store.append(self.branch, draft, perceptions).await?;
+        let _ = self.events.send(ev.clone());
+        Ok(ev)
+    }
+
+    async fn meta(&self, m: MetaEvent) -> Result<(), SimError> {
+        self.write(
+            EventDraft::new(self.now, EventKind::Meta(m), Visibility::System),
+            vec![],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Give characters who have never perceived anything a first look around.
+    async fn first_look(&self) -> Result<(), SimError> {
+        let (_, state) = self.store.head_state(self.branch).await?;
+        for who in self.minds.keys() {
+            let p = self
+                .store
+                .perspective(self.branch, who.clone(), None)
+                .await?;
+            if !p.perceptions(0).await?.is_empty() {
+                continue;
+            }
+            let loc = state.location_of(who).cloned();
+            let mut draft = EventDraft::new(
+                self.now,
+                EventKind::Outcome {
+                    summary: format!("{} takes in their surroundings", name_of(&state, who)),
+                    public_text: String::new(),
+                    hidden_truth: None,
+                    duration: None,
+                },
+                Visibility::Perceivable,
+            )
+            .by(who.clone());
+            if let Some(l) = loc {
+                draft = draft.at(l);
+            }
+            self.write(
+                draft,
+                vec![PerceptionDraft::full(
+                    who.clone(),
+                    tn_core::Sense::Sight,
+                    look_around(&state, who),
+                )],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    fn watcher_fired(&self, state: &WorldState) -> Option<String> {
+        self.world.watchers.iter().find_map(|w| {
+            let holds = w.when.iter().all(|c| {
+                let id: EntityId = c.entity.as_str().into();
+                let at_ok = c.at.as_ref().is_none_or(|at| {
+                    state.location_of(&id).map(|l| l.as_str()) == Some(at.as_str())
+                });
+                let within_ok = c.within.as_ref().is_none_or(|w| {
+                    let mut cur = state.get(&id).and_then(|e| e.container.clone());
+                    while let Some(c) = cur {
+                        if c.as_str() == w {
+                            return true;
+                        }
+                        cur = state.get(&c).and_then(|e| e.container.clone());
+                    }
+                    false
+                });
+                state.get(&id).is_some() && at_ok && within_ok
+            });
+            (holds && w.effect == "end_scenario").then(|| w.description.clone())
+        })
+    }
+
+    /// Run until a stop condition.
+    pub async fn run(&mut self) -> Result<StopReason, SimError> {
+        if self.minds.is_empty() {
+            return Ok(StopReason::NoActors);
+        }
+        self.first_look().await?;
+        loop {
+            if let Some(stop) = self.step().await? {
+                return Ok(stop);
+            }
+        }
+    }
+
+    /// Run one beat. Returns a reason when the run should stop.
+    pub async fn step(&mut self) -> Result<Option<StopReason>, SimError> {
+        let (_, state) = self.store.head_state(self.branch).await?;
+        if let Some(reason) = self.watcher_fired(&state) {
+            self.meta(MetaEvent::ScenarioEnd {
+                reason: reason.clone(),
+            })
+            .await?;
+            return Ok(Some(StopReason::ScenarioEnd(reason)));
+        }
+        if self.config.max_beats.is_some_and(|m| self.beats >= m) {
+            return Ok(Some(StopReason::MaxBeats));
+        }
+        let Some(t) = self.busy.values().min().copied() else {
+            return Ok(Some(StopReason::NoActors));
+        };
+        if self.config.until.is_some_and(|u| t > u) {
+            return Ok(Some(StopReason::Until));
+        }
+        self.now = self.now.max(t);
+        self.beats += 1;
+        let horizon = t + self.config.beat_window;
+        let due: Vec<EntityId> = self
+            .busy
+            .iter()
+            .filter(|(_, b)| **b <= horizon)
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        // Travellers whose journey ends now arrive before deciding anything.
+        for who in &due {
+            self.arrive(who).await?;
+        }
+        let (_, state) = self.store.head_state(self.branch).await?;
+
+        // Everyone due decides at once, each from their own perspective.
+        let turns = join_all(due.iter().map(|who| {
+            let mind = self.minds[who].clone();
+            let store = self.store.clone();
+            let branch = self.branch;
+            let now = self.now;
+            let last_seen = self.last_seen.get(who).copied().unwrap_or(0);
+            let who = who.clone();
+            async move {
+                let p = store.perspective(branch, who.clone(), None).await?;
+                let up_to = p.up_to();
+                let out = mind
+                    .take_turn(TurnContext {
+                        perspective: &p,
+                        now,
+                        last_seen,
+                    })
+                    .await;
+                Ok::<_, SimError>((who, up_to, out))
+            }
+        }))
+        .await;
+
+        let mut by_location: BTreeMap<EntityId, Vec<(Submitted, EventId)>> = BTreeMap::new();
+        let mut budget_stop = None;
+        for turn in turns {
+            let (who, up_to, out) = turn?;
+            self.last_seen.insert(who.clone(), up_to);
+            let out = match out {
+                Ok(o) => o,
+                Err(e) => {
+                    if let Some(r) = budget_reason(&e) {
+                        budget_stop = Some(r);
+                    } else if matches!(e, SimError::Llm(_)) {
+                        // The model backend is failing after retries; stop rather
+                        // than let the world tick on with nobody deciding.
+                        return Err(e);
+                    } else {
+                        tracing::warn!(character = %who, error = %e, "mind failed; character waits");
+                    }
+                    self.busy.insert(who, self.now + WorldDuration::minutes(1));
+                    continue;
+                }
+            };
+            let loc = state.location_of(&who).cloned();
+            let intent_ev = self.write_turn(&who, loc.as_ref(), out.clone()).await?;
+            match loc {
+                Some(l) => by_location.entry(l).or_default().push((
+                    Submitted {
+                        actor: who,
+                        intent: out.intent,
+                    },
+                    intent_ev,
+                )),
+                None => {
+                    self.busy.insert(who, self.now + WorldDuration::minutes(10));
+                }
+            }
+        }
+        if let Some(reason) = budget_stop {
+            self.meta(MetaEvent::BudgetPause {
+                scope: "llm".into(),
+                reason: reason.clone(),
+            })
+            .await?;
+            return Ok(Some(StopReason::Budget(reason)));
+        }
+
+        for (loc, group) in by_location {
+            if let Err(e) = self.resolve_group(&loc, &group).await {
+                if let Some(reason) = budget_reason(&e) {
+                    self.meta(MetaEvent::BudgetPause {
+                        scope: "llm".into(),
+                        reason: reason.clone(),
+                    })
+                    .await?;
+                    return Ok(Some(StopReason::Budget(reason)));
+                }
+                return Err(e);
+            }
+        }
+        Ok(None)
+    }
+
+    /// If `who` is on the way through an exit, bring them to its far end.
+    async fn arrive(&self, who: &EntityId) -> Result<(), SimError> {
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let Some(exit) = state
+            .get(who)
+            .and_then(|e| e.container.as_ref())
+            .and_then(|c| state.get(c))
+            .filter(|c| c.kind == EntityKind::Exit)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let Some(tn_core::ExitTarget::Location { id: dest }) = exit.target.clone() else {
+            return Ok(());
+        };
+        let from = exit
+            .container
+            .as_ref()
+            .map(|c| name_of(&state, c))
+            .unwrap_or_default();
+        let ops = vec![tn_core::StateOp::MoveTo {
+            entity: who.clone(),
+            container: dest.clone(),
+        }];
+        self.write(
+            EventDraft::new(
+                self.now,
+                EventKind::StateChange(ops.clone()),
+                Visibility::System,
+            )
+            .at(dest.clone())
+            .by(who.clone()),
+            vec![],
+        )
+        .await?;
+        let mut after = state.clone();
+        after.apply_all(&ops).map_err(|(_, e)| SimError::Mind {
+            character: who.clone(),
+            message: e.to_string(),
+        })?;
+        let summary = format!(
+            "{} arrives at {} from {from}",
+            name_of(&after, who),
+            name_of(&after, &dest)
+        );
+        self.write(
+            EventDraft::new(
+                self.now,
+                EventKind::Outcome {
+                    summary,
+                    public_text: String::new(),
+                    hidden_truth: None,
+                    duration: None,
+                },
+                Visibility::Perceivable,
+            )
+            .at(dest)
+            .by(who.clone()),
+            crate::perceive::arrival(&after, who, &from),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn write_turn(
+        &self,
+        who: &EntityId,
+        loc: Option<&EntityId>,
+        out: TurnOutput,
+    ) -> Result<EventId, SimError> {
+        let draft = |kind: EventKind, call| {
+            let mut d = EventDraft::new(self.now, kind, Visibility::private(who.clone()))
+                .by(who.clone())
+                .source(Source::Mind {
+                    actor: who.clone(),
+                    call,
+                });
+            if let Some(l) = loc {
+                d = d.at(l.clone());
+            }
+            d
+        };
+        for (kind, call) in out.records {
+            self.write(draft(kind, call), vec![]).await?;
+        }
+        Ok(self
+            .write(draft(EventKind::Intent(out.intent), out.call), vec![])
+            .await?
+            .id)
+    }
+
+    async fn resolve_group(
+        &mut self,
+        loc: &EntityId,
+        group: &[(Submitted, EventId)],
+    ) -> Result<(), SimError> {
+        let (head, state) = self.store.head_state(self.branch).await?;
+        // Only those still here are resolved together; anyone who moved has already
+        // been resolved elsewhere this beat.
+        let intents: Vec<Submitted> = group
+            .iter()
+            .map(|(s, _)| s.clone())
+            .filter(|s| state.location_of(&s.actor) == Some(loc))
+            .collect();
+        let cause: BTreeMap<EntityId, EventId> =
+            group.iter().map(|(s, id)| (s.actor.clone(), *id)).collect();
+        let recent: Vec<String> = self
+            .store
+            .events(
+                self.branch,
+                &EventQuery {
+                    after_seq: Some(head.saturating_sub(60)),
+                    location: Some(loc.clone()),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .iter()
+            .filter_map(|e| recent_line(&e.kind, &state))
+            .rev()
+            .take(12)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+
+        let lore: Vec<String> = self
+            .store
+            .events(
+                self.branch,
+                &EventQuery {
+                    location: Some(loc.clone()),
+                    kind_tag: Some("lore_fact".into()),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                EventKind::LoreFact(f) => Some(f.text),
+                _ => None,
+            })
+            .collect();
+        let lore = &lore[lore.len().saturating_sub(30)..];
+
+        let res = self
+            .resolver
+            .resolve(&state, loc, self.now, &intents, &recent, lore)
+            .await?;
+        // Busy times first, so a perception below can still interrupt someone who
+        // chose to wait this beat.
+        for (s, _) in group {
+            let d = res
+                .durations
+                .get(&s.actor)
+                .copied()
+                .unwrap_or(WorldDuration::minutes(1));
+            self.busy
+                .insert(s.actor.clone(), self.now + d.max(WorldDuration::secs(1)));
+        }
+        let acting: Vec<&EntityId> = intents
+            .iter()
+            .filter(|s| !matches!(s.intent, tn_core::Intent::Wait { .. }))
+            .map(|s| &s.actor)
+            .collect();
+        for effect in res.effects {
+            let caused = cause.get(&effect.actor).copied();
+            let mut effect = effect;
+            if !effect.ops.is_empty() {
+                let mut d = EventDraft::new(
+                    self.now,
+                    EventKind::StateChange(effect.ops.clone()),
+                    Visibility::System,
+                )
+                .at(loc.clone())
+                .by(effect.actor.clone())
+                .source(Source::Resolver { call: effect.call });
+                if let Some(c) = caused {
+                    d = d.caused_by(c);
+                }
+                match self.write(d, vec![]).await {
+                    Ok(_) => {}
+                    Err(StoreError::InvalidState { error, .. }) => {
+                        tracing::warn!(actor = %effect.actor, %error, "ruled state change no longer applies");
+                        effect = failure(
+                            &effect.actor,
+                            "You try, but it doesn't work out.",
+                            format!("ruling no longer applies: {error}"),
+                        );
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let source = match effect.call {
+                Some(call) => Source::Resolver { call: Some(call) },
+                None => Source::Engine,
+            };
+            let mut d = EventDraft::new(self.now, effect.kind, effect.visibility)
+                .at(loc.clone())
+                .by(effect.actor.clone())
+                .source(source);
+            if let Some(c) = caused {
+                d = d.caused_by(c);
+            }
+            self.wake(&effect.perceptions, &acting, &state);
+            self.write(d, effect.perceptions).await?;
+        }
+        for (fact, call) in res.facts {
+            self.write(
+                EventDraft::new(self.now, EventKind::LoreFact(fact), Visibility::Referee)
+                    .at(loc.clone())
+                    .source(Source::Resolver { call }),
+                vec![],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Interrupt busy characters who perceive something that demands attention.
+    fn wake(&mut self, perceptions: &[PerceptionDraft], acting: &[&EntityId], state: &WorldState) {
+        for p in perceptions {
+            if acting.contains(&&p.observer) {
+                continue;
+            }
+            let travelling = state
+                .get(&p.observer)
+                .and_then(|e| e.container.as_ref())
+                .and_then(|c| state.get(c))
+                .is_some_and(|c| c.kind == EntityKind::Exit);
+            if travelling {
+                continue;
+            }
+            let Some(busy) = self.busy.get(&p.observer).copied() else {
+                continue;
+            };
+            if busy <= self.now + self.config.beat_window {
+                continue;
+            }
+            let first = state
+                .get(&p.observer)
+                .filter(|e| e.kind == EntityKind::Character)
+                .and_then(|e| e.name.split_whitespace().next())
+                .unwrap_or("");
+            let text = &p.text;
+            if (!first.is_empty() && text.contains(first))
+                || text.contains(" to you")
+                || text.contains("shout")
+            {
+                tracing::debug!(character = %p.observer, "interrupted");
+                self.busy
+                    .insert(p.observer.clone(), self.now + WorldDuration::secs(1));
+            }
+        }
+    }
+}

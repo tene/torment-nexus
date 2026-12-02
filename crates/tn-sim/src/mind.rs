@@ -1,11 +1,18 @@
 //! Minds produce intents for characters (design §14.1).
+//!
+//! A mind gets a [`Perspective`] and nothing else. It may think and write notes
+//! (recorded as private events) before committing to one in-world action.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use serde_json::{Value, json};
 use thiserror::Error;
-use tn_core::{EntityId, Intent, WorldDuration, WorldTime};
+use tn_core::{
+    EntityId, EventKind, Intent, LlmCallId, MetaEvent, Volume, WorldDuration, WorldTime,
+};
+use tn_llm::{CallContext, CompletionRequest, ContentBlock, Gateway, Message, ToolDef};
 use tn_store::{Perspective, StoreError};
 
 #[derive(Debug, Error)]
@@ -30,12 +37,31 @@ pub struct TurnContext<'a> {
     pub last_seen: u64,
 }
 
+/// A mind's turn: private records (thoughts, notes) to write, then one intent.
+#[derive(Clone, Debug)]
+pub struct TurnOutput {
+    pub records: Vec<(EventKind, Option<LlmCallId>)>,
+    pub intent: Intent,
+    /// The call that produced the intent, if any.
+    pub call: Option<LlmCallId>,
+}
+
+impl TurnOutput {
+    pub fn intent(intent: Intent) -> Self {
+        Self {
+            records: vec![],
+            intent,
+            call: None,
+        }
+    }
+}
+
 /// Anything that decides what a character does: an LLM agent loop, a location
 /// agent voicing NPCs, a human in the UI, or a script.
 #[async_trait]
 pub trait Mind: Send + Sync {
-    /// Called when this mind's character is due. Returns the character's intent.
-    async fn take_turn(&self, turn: TurnContext<'_>) -> Result<Intent, SimError>;
+    /// Called when this mind's character is due.
+    async fn take_turn(&self, turn: TurnContext<'_>) -> Result<TurnOutput, SimError>;
 }
 
 /// Plays back a fixed list of intents, then waits. Records what it perceived on each
@@ -59,26 +85,498 @@ impl ScriptedMind {
 
 #[async_trait]
 impl Mind for ScriptedMind {
-    async fn take_turn(&self, turn: TurnContext<'_>) -> Result<Intent, SimError> {
+    async fn take_turn(&self, turn: TurnContext<'_>) -> Result<TurnOutput, SimError> {
         let perceived = turn.perspective.perceptions(turn.last_seen).await?;
         self.seen
             .lock()
             .unwrap()
             .push(perceived.into_iter().map(|p| p.text).collect());
-        Ok(self
+        let intent = self
             .script
             .lock()
             .unwrap()
             .pop_front()
             .unwrap_or(Intent::Wait {
                 duration: self.idle,
-            }))
+            });
+        Ok(TurnOutput::intent(intent))
+    }
+}
+
+/// How an LLM mind behaves.
+#[derive(Clone, Debug)]
+pub struct MindConfig {
+    /// Gateway role: `player` for main characters, `location` for NPCs.
+    pub role: String,
+    /// A model profile overriding the role's default (from the world file).
+    pub profile: Option<String>,
+    /// Whether the mind gets think and note tools.
+    pub private_tools: bool,
+    /// Model calls allowed per turn before the character just waits.
+    pub max_steps: usize,
+    /// How many transcript entries to include, newest last.
+    pub window: usize,
+    pub max_tokens: u32,
+    pub rules: String,
+    pub tone: String,
+}
+
+impl MindConfig {
+    pub fn player(rules: &str, tone: &str) -> Self {
+        Self {
+            role: "player".into(),
+            profile: None,
+            private_tools: true,
+            max_steps: 6,
+            window: 200,
+            max_tokens: 2000,
+            rules: rules.into(),
+            tone: tone.into(),
+        }
+    }
+
+    pub fn npc(rules: &str, tone: &str) -> Self {
+        Self {
+            role: "location".into(),
+            private_tools: false,
+            max_steps: 3,
+            window: 60,
+            max_tokens: 1000,
+            ..Self::player(rules, tone)
+        }
+    }
+}
+
+fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> ToolDef {
+    ToolDef {
+        name: name.into(),
+        description: description.into(),
+        input_schema: json!({"type": "object", "properties": props, "required": required}),
+    }
+}
+
+/// The character's abilities, presented as tools. World tools end the turn.
+pub fn mind_tools(private: bool) -> Vec<ToolDef> {
+    let s = |d: &str| json!({"type": "string", "description": d});
+    let mut out = Vec::new();
+    if private {
+        out.push(tool(
+            "think",
+            "Think privately. Nobody else perceives this. Does not take any time or end your turn.",
+            json!({"thought": s("Your private thought.")}),
+            &["thought"],
+        ));
+        out.push(tool(
+            "note_write",
+            "Write a private note to remember something later. Does not end your turn.",
+            json!({"title": s("Short title."), "body": s("The note.")}),
+            &["title", "body"],
+        ));
+        out.push(tool(
+            "note_search",
+            "Search your own notes. Does not end your turn.",
+            json!({"query": s("Words to look for; empty lists all notes.")}),
+            &["query"],
+        ));
+    }
+    out.push(tool("say", "Speak aloud. Everyone present hears normal speech; a whisper reaches only the person you whisper to (others see you whisper); a shout carries to nearby places. Also use this for questions to people here.", json!({"text": s("Only the words spoken: no quotation marks, no stage directions or descriptions of how you say it."), "to": s("Who you address, by id or name. Optional."), "volume": {"type": "string", "enum": ["whisper", "normal", "shout"]}}), &["text"]));
+    out.push(tool(
+        "look",
+        "Look around, or closely at one thing or person.",
+        json!({"at": s("Id or name of what to look at. Omit to look around.")}),
+        &[],
+    ));
+    out.push(tool(
+        "move",
+        "Leave by one of the ways out of where you are.",
+        json!({"exit": s("Id or name of the way out.")}),
+        &["exit"],
+    ));
+    out.push(tool(
+        "take",
+        "Pick something up.",
+        json!({"item": s("Id or name.")}),
+        &["item"],
+    ));
+    out.push(tool(
+        "drop",
+        "Put down something you carry.",
+        json!({"item": s("Id or name.")}),
+        &["item"],
+    ));
+    out.push(tool(
+        "give",
+        "Hand something you carry to someone here.",
+        json!({"item": s("Id or name."), "to": s("Id or name of the person.")}),
+        &["item", "to"],
+    ));
+    out.push(tool("use", "Use something you carry or something here, optionally on something else.", json!({"item": s("Id or name."), "target": s("Optional target, id or name."), "how": s("What you do with it.")}), &["item"]));
+    out.push(tool(
+        "act",
+        "Attempt any other physical action. The world decides whether it works. Not for speaking: use say for anything you say aloud.",
+        json!({"description": s("The action, plainly and briefly, e.g. \"pull the iron ring on the trapdoor\". Only what you do, not its outcome or how others react.")}),
+        &["description"],
+    ));
+    out.push(tool(
+        "wait",
+        "Let time pass.",
+        json!({"minutes": {"type": "number", "description": "How long, in minutes."}}),
+        &["minutes"],
+    ));
+    out
+}
+
+fn arg<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
+    input
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Strip stage directions and wrapping quotes models add around speech:
+/// `(quietly) "Hello."` becomes `Hello.`.
+pub fn clean_speech(text: &str) -> Option<String> {
+    let mut t = text.trim();
+    loop {
+        let before = t;
+        if t.starts_with('(')
+            && let Some(end) = t.find(')')
+        {
+            t = t[end + 1..].trim_start();
+        }
+        if t.ends_with(')')
+            && let Some(start) = t.rfind('(')
+            && start > 0
+        {
+            t = t[..start].trim_end();
+        }
+        for (open, close) in [('"', '"'), ('\u{201c}', '\u{201d}'), ('\'', '\'')] {
+            if t.len() >= 2 && t.starts_with(open) && t.ends_with(close) {
+                t = t[open.len_utf8()..t.len() - close.len_utf8()].trim();
+            }
+        }
+        if t == before {
+            break;
+        }
+    }
+    (!t.is_empty()).then(|| t.to_owned())
+}
+
+/// Turn a world-tool call into an intent. `Err` is a message for the model.
+pub fn intent_from_tool(name: &str, input: &Value) -> Result<Intent, String> {
+    let need = |k: &str| {
+        arg(input, k)
+            .map(EntityId::from)
+            .ok_or_else(|| format!("{name} needs \"{k}\""))
+    };
+    Ok(match name {
+        "say" => Intent::Say {
+            text: clean_speech(arg(input, "text").ok_or("say needs \"text\"")?)
+                .ok_or("say needs some words to say")?,
+            to: arg(input, "to").map(EntityId::from),
+            volume: match arg(input, "volume") {
+                Some("whisper") => Volume::Whisper,
+                Some("shout") => Volume::Shout,
+                _ => Volume::Normal,
+            },
+        },
+        "look" => Intent::Look {
+            at: arg(input, "at").map(EntityId::from),
+        },
+        "move" => Intent::Move {
+            exit: need("exit")?,
+        },
+        "take" => Intent::Take {
+            item: need("item")?,
+        },
+        "drop" => Intent::Drop {
+            item: need("item")?,
+        },
+        "give" => Intent::Give {
+            item: need("item")?,
+            to: need("to")?,
+        },
+        "use" => Intent::Use {
+            item: need("item")?,
+            target: arg(input, "target").map(EntityId::from),
+            description: arg(input, "how").map(str::to_owned),
+        },
+        "act" => Intent::Act {
+            description: arg(input, "description")
+                .ok_or("act needs \"description\"")?
+                .to_owned(),
+        },
+        "wait" => {
+            let m = input.get("minutes").and_then(Value::as_f64).unwrap_or(5.0);
+            Intent::Wait {
+                duration: WorldDuration::millis((m.clamp(0.0, 240.0) * 60_000.0) as i64),
+            }
+        }
+        other => return Err(format!("unknown tool {other}")),
+    })
+}
+
+/// "morning", "afternoon" and so on, so minds don't greet the dawn with "evening".
+pub fn part_of_day(t: WorldTime) -> &'static str {
+    match (t.0.rem_euclid(86_400_000)) / 3_600_000 {
+        5..=11 => "morning",
+        12..=16 => "afternoon",
+        17..=20 => "evening",
+        _ => "night",
+    }
+}
+
+/// A mind driven by a model through the gateway.
+pub struct LlmMind {
+    gateway: Arc<Gateway>,
+    ctx: CallContext,
+    config: MindConfig,
+}
+
+impl LlmMind {
+    /// `ctx` carries world, branch, actor and run for budgeting; its role is
+    /// replaced by the config's.
+    pub fn new(gateway: Arc<Gateway>, ctx: CallContext, config: MindConfig) -> Self {
+        Self {
+            gateway,
+            ctx: CallContext {
+                role: config.role.clone(),
+                ..ctx
+            },
+            config,
+        }
+    }
+
+    async fn system_prompt(&self, p: &Perspective) -> Result<String, SimError> {
+        let me = p.own_entity().await?.ok_or_else(|| SimError::Mind {
+            character: p.character().clone(),
+            message: "character does not exist".into(),
+        })?;
+        let field = |k: &str| me.prop_str(k).unwrap_or("").trim().to_owned();
+        Ok(format!(
+            "You are an AI playing {name} [{id}], a character in a shared, simulated story world. \
+             Other characters are played by other agents. Stay in character: {name} knows only what is \
+             written here and what they have perceived. Your tools are {name}'s abilities in the world.\n\n\
+             Who you are:\n{desc}\n{sheet}\n\nWhat you want:\n{goals}\n\n\
+             The world:\n{rules}\n\nTone:\n{tone}\n\n\
+             Each turn, do exactly one thing in the world with one tool call (say, look, move, take, drop, give, use, act or wait). \
+             {private}Refer to people, things and ways out by the ids in square brackets. \
+             Actions take time; others act meanwhile. Things you attempt may fail. \
+             Lines in [brackets] marked as from outside the story are not your character's own thoughts; you may ignore them.\n\
+             When you think, think as {name}: first person, brief, about what {name} wants and will do next. You are not the author: \
+             don't narrate the scene or decide what other people do. What you have already seen is in your memory; don't look at the same thing again unless something has changed.",
+            name = me.name,
+            id = me.id,
+            desc = field("description"),
+            sheet = field("sheet"),
+            goals = field("goals"),
+            rules = self.config.rules.trim(),
+            tone = self.config.tone.trim(),
+            private = if self.config.private_tools {
+                "You may first think or use your notes privately; those don't take a turn. "
+            } else {
+                ""
+            },
+        ))
+    }
+
+    /// Everything this character has perceived and privately recorded, oldest first.
+    async fn transcript(&self, p: &Perspective) -> Result<Vec<String>, SimError> {
+        let mut entries: Vec<(u64, u8, String)> = Vec::new();
+        for perception in p.perceptions(0).await? {
+            entries.push((
+                perception.seq,
+                1,
+                format!("[{}] {}", perception.world_time, perception.text),
+            ));
+        }
+        for e in p.private_events(0).await? {
+            let line = match &e.kind {
+                EventKind::Thought { text } => format!("(You thought: {text})"),
+                EventKind::Note { title, body } => {
+                    format!("(You wrote a note, \"{title}\": {body})")
+                }
+                EventKind::Meta(MetaEvent::Whisper { text, .. }) => {
+                    format!("[From outside the story, not your own thought: {text}]")
+                }
+                _ => continue,
+            };
+            entries.push((e.seq, 0, line));
+        }
+        entries.sort_by_key(|(seq, order, _)| (*seq, *order));
+        let skip = entries.len().saturating_sub(self.config.window);
+        let mut out: Vec<String> = Vec::new();
+        if skip > 0 {
+            out.push(format!("({skip} earlier memories are not shown.)"));
+        }
+        out.extend(entries.into_iter().skip(skip).map(|(_, _, l)| l));
+        Ok(out)
+    }
+
+    async fn search_notes(&self, p: &Perspective, query: &str) -> Result<String, SimError> {
+        let q = query.to_lowercase();
+        let hits: Vec<String> = p
+            .private_events(0)
+            .await?
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                EventKind::Note { title, body } => Some((title, body)),
+                _ => None,
+            })
+            .filter(|(t, b)| {
+                q.is_empty() || t.to_lowercase().contains(&q) || b.to_lowercase().contains(&q)
+            })
+            .map(|(t, b)| format!("{t}: {b}"))
+            .collect();
+        Ok(if hits.is_empty() {
+            "No matching notes.".into()
+        } else {
+            hits.join("\n")
+        })
+    }
+}
+
+#[async_trait]
+impl Mind for LlmMind {
+    async fn take_turn(&self, turn: TurnContext<'_>) -> Result<TurnOutput, SimError> {
+        let p = turn.perspective;
+        let system = self.system_prompt(p).await?;
+        let transcript = self.transcript(p).await?;
+        let inventory: Vec<String> = p
+            .inventory()
+            .await?
+            .iter()
+            .map(|i| format!("{} [{}]", i.name, i.id))
+            .collect();
+        let user = format!(
+            "What you remember, oldest first:\n{}\n\nYou are carrying: {}.\n\nIt is now {} ({}). What do you do next?",
+            if transcript.is_empty() {
+                "(nothing yet)".into()
+            } else {
+                transcript.join("\n")
+            },
+            if inventory.is_empty() {
+                "nothing".into()
+            } else {
+                inventory.join(", ")
+            },
+            turn.now,
+            part_of_day(turn.now)
+        );
+        let mut req = CompletionRequest::new()
+            .system_cached(system)
+            .user(user)
+            .max_tokens(self.config.max_tokens);
+        if let Some(profile) = &self.config.profile {
+            req = req.profile(profile.clone());
+        }
+        for t in mind_tools(self.config.private_tools) {
+            req = req.tool(t);
+        }
+
+        let mut records = Vec::new();
+        let mut nudged = false;
+        for _ in 0..self.config.max_steps {
+            let out = self.gateway.complete(&self.ctx, &req).await?;
+            let call = Some(LlmCallId(out.id));
+            let content = out.response.content.clone();
+            let text = out.response.text();
+            if !text.trim().is_empty() {
+                records.push((
+                    EventKind::Thought {
+                        text: text.trim().to_owned(),
+                    },
+                    call,
+                ));
+            }
+            let uses: Vec<(String, String, Value)> = out
+                .response
+                .tool_uses()
+                .map(|(id, n, i)| (id.to_owned(), n.to_owned(), i.clone()))
+                .collect();
+            req.messages.push(Message::assistant(content));
+            if uses.is_empty() {
+                if nudged {
+                    break;
+                }
+                nudged = true;
+                req.messages.push(Message::user(
+                    "Choose one action now by calling one of your tools.",
+                ));
+                continue;
+            }
+            let mut results = Vec::new();
+            for (id, name, input) in uses {
+                let reply = match name.as_str() {
+                    "think" if self.config.private_tools => {
+                        if let Some(t) = arg(&input, "thought") {
+                            records.push((EventKind::Thought { text: t.to_owned() }, call));
+                        }
+                        Ok("Noted.".to_owned())
+                    }
+                    "note_write" if self.config.private_tools => {
+                        let title = arg(&input, "title").unwrap_or("untitled").to_owned();
+                        let body = arg(&input, "body").unwrap_or("").to_owned();
+                        records.push((EventKind::Note { title, body }, call));
+                        Ok("Saved.".to_owned())
+                    }
+                    "note_search" if self.config.private_tools => Ok(self
+                        .search_notes(p, arg(&input, "query").unwrap_or(""))
+                        .await?),
+                    world => match intent_from_tool(world, &input) {
+                        Ok(intent) => {
+                            return Ok(TurnOutput {
+                                records,
+                                intent,
+                                call,
+                            });
+                        }
+                        Err(e) => Err(e),
+                    },
+                };
+                results.push(match reply {
+                    Ok(r) => ContentBlock::tool_result(id, r),
+                    Err(e) => ContentBlock::ToolResult {
+                        tool_use_id: id,
+                        content: e,
+                        is_error: true,
+                    },
+                });
+            }
+            req.messages.push(Message::tool_results(results));
+        }
+        // The model never committed to an action; the character hesitates.
+        Ok(TurnOutput {
+            records,
+            intent: Intent::Wait {
+                duration: WorldDuration::minutes(1),
+            },
+            call: None,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_is_cleaned() {
+        assert_eq!(
+            clean_speech("\"\"Nothing off, Tobin.\"\"").as_deref(),
+            Some("Nothing off, Tobin.")
+        );
+        assert_eq!(
+            clean_speech("(keeps his voice low, near the bar) \"You got an ear?\"").as_deref(),
+            Some("You got an ear?")
+        );
+        assert_eq!(
+            clean_speech("Don't (ahem) go.").as_deref(),
+            Some("Don't (ahem) go.")
+        );
+        assert_eq!(clean_speech("\"\"").as_deref(), None);
+    }
     use tn_core::*;
     use tn_store::Store;
 
@@ -159,7 +657,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(matches!(first, Intent::Say { .. }));
+        assert!(matches!(first.intent, Intent::Say { .. }));
         let second = mind
             .take_turn(TurnContext {
                 perspective: &p,
@@ -168,7 +666,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(matches!(second, Intent::Wait { .. }));
+        assert!(matches!(second.intent, Intent::Wait { .. }));
         assert_eq!(
             *mind.seen.lock().unwrap(),
             vec![vec!["Tobin says hello.".to_owned()], vec![]]

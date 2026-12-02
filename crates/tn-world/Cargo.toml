@@ -1,0 +1,17 @@
+[package]
+name = "tn-world"
+description = "World files: the format for hand-built worlds and the importer"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tn-core.workspace = true
+tn-store.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

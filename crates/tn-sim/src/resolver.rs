@@ -1,0 +1,1069 @@
+//! Resolution: characters intend, the world decides (design §8).
+//!
+//! Unambiguous intents (speaking, looking, walking through an exit, picking
+//! something up) are resolved in plain Rust. Freeform actions go to the LLM
+//! resolver in one call per beat, so simultaneous actions are ruled together.
+//! Every proposed state change is validated against a working copy of the state
+//! before it is returned.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tn_core::{
+    EntityId, EntityKind, EventKind, ExitTarget, Intent, LlmCallId, LoreFact, PerceptionDraft,
+    StateOp, Visibility, Volume, WorldDuration, WorldState, WorldTime,
+};
+use tn_llm::{CallContext, CompletionRequest, ContentBlock, Gateway, Message, ToolDef};
+
+use crate::SimError;
+use crate::describe::{
+    description, find, is_fixed, is_open_container, location_of, look_around, look_at, name_of,
+};
+use crate::perceive;
+
+/// One intent submitted in a beat.
+#[derive(Clone, Debug)]
+pub struct Submitted {
+    pub actor: EntityId,
+    pub intent: Intent,
+}
+
+/// Something to write: an optional state change, then a narrative event with its
+/// perceptions.
+#[derive(Clone, Debug)]
+pub struct Effect {
+    pub actor: EntityId,
+    pub ops: Vec<StateOp>,
+    pub kind: EventKind,
+    pub visibility: Visibility,
+    pub perceptions: Vec<PerceptionDraft>,
+    pub call: Option<LlmCallId>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Resolution {
+    pub effects: Vec<Effect>,
+    pub durations: BTreeMap<EntityId, WorldDuration>,
+    pub facts: Vec<(LoreFact, Option<LlmCallId>)>,
+}
+
+fn outcome_kind(
+    summary: String,
+    public: &str,
+    hidden: Option<String>,
+    d: WorldDuration,
+) -> EventKind {
+    EventKind::Outcome {
+        summary,
+        public_text: public.to_owned(),
+        hidden_truth: hidden.filter(|h| !h.trim().is_empty()),
+        duration: Some(d),
+    }
+}
+
+/// A failed attempt that only the actor notices.
+pub fn failure(actor: &EntityId, actor_text: &str, summary: String) -> Effect {
+    Effect {
+        actor: actor.clone(),
+        ops: vec![],
+        kind: outcome_kind(summary, "", None, WorldDuration::secs(2)),
+        visibility: Visibility::Perceivable,
+        perceptions: vec![PerceptionDraft::full(
+            actor.clone(),
+            tn_core::Sense::Proprioception,
+            actor_text,
+        )],
+        call: None,
+    }
+}
+
+enum Fast {
+    Done(Vec<Effect>, WorldDuration),
+    NeedsRuling,
+}
+
+fn speech_duration(text: &str) -> WorldDuration {
+    let words = text.split_whitespace().count() as i64;
+    WorldDuration::millis((words * 400).max(2_000))
+}
+
+/// Resolve an unambiguous intent against `state`, updating it.
+fn fast_path(state: &mut WorldState, actor: &EntityId, intent: &Intent) -> Fast {
+    let who = name_of(state, actor);
+    let fail = |text: String| {
+        Fast::Done(
+            vec![failure(actor, &text, format!("{who} failed: {text}"))],
+            WorldDuration::secs(2),
+        )
+    };
+    let Some(loc) = location_of(state, actor).map(|l| l.id.clone()) else {
+        return fail("You are nowhere.".into());
+    };
+    let simple = |state: &WorldState, ops: Vec<StateOp>, you: String, them: String, d: i64| {
+        let perceptions = perceive::outcome(state, actor, &you, &them, &BTreeMap::new());
+        Fast::Done(
+            vec![Effect {
+                actor: actor.clone(),
+                ops,
+                kind: outcome_kind(them.clone(), &them, None, WorldDuration::secs(d)),
+                visibility: Visibility::Perceivable,
+                perceptions,
+                call: None,
+            }],
+            WorldDuration::secs(d),
+        )
+    };
+    match intent {
+        Intent::Say { text, to, volume } => {
+            let to = to.as_ref().and_then(|t| find(state, actor, t.as_str()));
+            let perceptions = perceive::speech(state, actor, text, *volume, to.as_ref());
+            Fast::Done(
+                vec![Effect {
+                    actor: actor.clone(),
+                    ops: vec![],
+                    kind: EventKind::Speech {
+                        speaker: actor.clone(),
+                        text: text.clone(),
+                        volume: *volume,
+                        to,
+                    },
+                    visibility: Visibility::Perceivable,
+                    perceptions,
+                    call: None,
+                }],
+                speech_duration(text),
+            )
+        }
+        Intent::Look { at } => {
+            let (text, summary) = match at {
+                None => (look_around(state, actor), format!("{who} looks around")),
+                Some(r) => match find(state, actor, r.as_str()) {
+                    Some(id) => (
+                        look_at(state, actor, &id),
+                        format!("{who} looks at {}", name_of(state, &id)),
+                    ),
+                    // Scenery from a description, or something not modelled as an
+                    // entity: the referee describes it.
+                    None => return Fast::NeedsRuling,
+                },
+            };
+            Fast::Done(
+                vec![Effect {
+                    actor: actor.clone(),
+                    ops: vec![],
+                    kind: outcome_kind(summary, "", None, WorldDuration::secs(5)),
+                    visibility: Visibility::Perceivable,
+                    perceptions: vec![PerceptionDraft::full(
+                        actor.clone(),
+                        tn_core::Sense::Sight,
+                        text,
+                    )],
+                    call: None,
+                }],
+                WorldDuration::secs(5),
+            )
+        }
+        Intent::Move { exit } => {
+            let Some(id) = find(state, actor, exit.as_str()) else {
+                return fail(format!("There is no way out called \"{exit}\" here."));
+            };
+            let e = state.get(&id).expect("found").clone();
+            if e.kind != EntityKind::Exit || e.container.as_ref() != Some(&loc) {
+                return fail(format!("{} is not a way out of here.", e.name));
+            }
+            if e.props
+                .get("locked")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return fail(format!("{} is locked.", e.name));
+            }
+            let Some(ExitTarget::Location { id: dest }) = e.target.clone() else {
+                return fail(format!("{} leads nowhere you can go yet.", e.name));
+            };
+            // The traveller is on the way (inside the exit) until the engine
+            // brings them in when the journey ends.
+            let before = state.clone();
+            let ops = vec![StateOp::MoveTo {
+                entity: actor.clone(),
+                container: id.clone(),
+            }];
+            if state.apply_all(&ops).is_err() {
+                return fail("You can't go that way.".into());
+            }
+            let secs = e
+                .props
+                .get("travel_secs")
+                .and_then(Value::as_i64)
+                .unwrap_or(10)
+                .max(1);
+            let summary = format!(
+                "{who} sets off by {} toward {}",
+                e.name,
+                name_of(state, &dest)
+            );
+            Fast::Done(
+                vec![Effect {
+                    actor: actor.clone(),
+                    ops,
+                    kind: outcome_kind(summary, "", None, WorldDuration::secs(secs)),
+                    visibility: Visibility::Perceivable,
+                    perceptions: perceive::departure(&before, actor, &e.name),
+                    call: None,
+                }],
+                WorldDuration::secs(secs),
+            )
+        }
+        Intent::Take { item } => {
+            let Some(id) = find(state, actor, item.as_str()) else {
+                return fail(format!("You don't see \"{item}\" here."));
+            };
+            let e = state.get(&id).expect("found").clone();
+            let holder = e.container.as_ref().and_then(|c| state.get(c)).cloned();
+            if e.kind != EntityKind::Item {
+                return fail(format!("You can't pick up {}.", e.name));
+            }
+            if holder.as_ref().map(|h| &h.id) == Some(actor) {
+                return fail(format!("You already have {}.", e.name));
+            }
+            if is_fixed(&e) {
+                return fail(format!("{} won't budge.", e.name));
+            }
+            match &holder {
+                Some(h) if h.kind == EntityKind::Character => {
+                    return fail(format!(
+                        "{} has {}. Ask, or try something else.",
+                        h.name, e.name
+                    ));
+                }
+                Some(h) if h.id == loc || is_open_container(h) => {}
+                _ => return fail(format!("You can't reach {}.", e.name)),
+            }
+            let ops = vec![StateOp::MoveTo {
+                entity: id.clone(),
+                container: actor.clone(),
+            }];
+            let before = state.clone();
+            if state.apply_all(&ops).is_err() {
+                return fail(format!("You can't take {}.", e.name));
+            }
+            simple(
+                &before,
+                ops,
+                format!("You take {}.", e.name),
+                format!("{who} takes {}.", e.name),
+                3,
+            )
+        }
+        Intent::Drop { item } => {
+            let Some(id) = find(state, actor, item.as_str())
+                .filter(|i| state.get(i).and_then(|e| e.container.as_ref()) == Some(actor))
+            else {
+                return fail(format!("You aren't carrying \"{item}\"."));
+            };
+            let ops = vec![StateOp::MoveTo {
+                entity: id.clone(),
+                container: loc.clone(),
+            }];
+            let before = state.clone();
+            state.apply_all(&ops).expect("held item can be dropped");
+            let name = name_of(state, &id);
+            simple(
+                &before,
+                ops,
+                format!("You put down {name}."),
+                format!("{who} puts down {name}."),
+                2,
+            )
+        }
+        Intent::Give { item, to } => {
+            let held = find(state, actor, item.as_str())
+                .filter(|i| state.get(i).and_then(|e| e.container.as_ref()) == Some(actor));
+            let Some(id) = held else {
+                return fail(format!("You aren't carrying \"{item}\"."));
+            };
+            let Some(rec) = find(state, actor, to.as_str()).filter(|r| {
+                state
+                    .get(r)
+                    .is_some_and(|e| e.kind == EntityKind::Character)
+                    && r != actor
+            }) else {
+                return fail(format!("There is nobody called \"{to}\" here."));
+            };
+            let (iname, rname) = (name_of(state, &id), name_of(state, &rec));
+            let ops = vec![StateOp::MoveTo {
+                entity: id,
+                container: rec.clone(),
+            }];
+            let before = state.clone();
+            state.apply_all(&ops).expect("held item can be given");
+            let mut overrides = BTreeMap::new();
+            overrides.insert(rec, format!("{who} gives you {iname}."));
+            let perceptions = perceive::outcome(
+                &before,
+                actor,
+                &format!("You give {iname} to {rname}."),
+                &format!("{who} gives {iname} to {rname}."),
+                &overrides,
+            );
+            Fast::Done(
+                vec![Effect {
+                    actor: actor.clone(),
+                    ops,
+                    kind: outcome_kind(
+                        format!("{who} gives {iname} to {rname}"),
+                        "",
+                        None,
+                        WorldDuration::secs(3),
+                    ),
+                    visibility: Visibility::Perceivable,
+                    perceptions,
+                    call: None,
+                }],
+                WorldDuration::secs(3),
+            )
+        }
+        Intent::Equip { item, slot } => {
+            let Some(id) = find(state, actor, item.as_str()) else {
+                return fail(format!("You aren't carrying \"{item}\"."));
+            };
+            let ops = vec![StateOp::Equip {
+                character: actor.clone(),
+                item: id.clone(),
+                slot: slot.clone(),
+            }];
+            let before = state.clone();
+            if let Err((_, e)) = state.apply_all(&ops) {
+                return fail(format!("You can't: {e}."));
+            }
+            let n = name_of(state, &id);
+            simple(
+                &before,
+                ops,
+                format!("You put on {n}."),
+                format!("{who} puts on {n}."),
+                5,
+            )
+        }
+        Intent::Unequip { item } => {
+            let Some(id) = find(state, actor, item.as_str()) else {
+                return fail(format!("You aren't wearing \"{item}\"."));
+            };
+            let ops = vec![StateOp::Unequip {
+                character: actor.clone(),
+                item: id.clone(),
+            }];
+            let before = state.clone();
+            if let Err((_, e)) = state.apply_all(&ops) {
+                return fail(format!("You can't: {e}."));
+            }
+            let n = name_of(state, &id);
+            simple(
+                &before,
+                ops,
+                format!("You take off {n}."),
+                format!("{who} takes off {n}."),
+                5,
+            )
+        }
+        Intent::Wait { duration } => {
+            let d = WorldDuration(duration.0.clamp(10_000, 2 * 3_600_000));
+            Fast::Done(vec![], d)
+        }
+        Intent::Message { .. } => fail("You have no way to send messages here.".into()),
+        Intent::Act { .. } | Intent::Use { .. } => Fast::NeedsRuling,
+    }
+}
+
+/// The LLM resolver's structured answer.
+#[derive(Debug, Deserialize)]
+struct Ruling {
+    outcomes: Vec<RulingOutcome>,
+    #[serde(default)]
+    facts: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RulingOutcome {
+    actor: String,
+    #[serde(default)]
+    result: String,
+    actor_text: String,
+    #[serde(default)]
+    public_text: String,
+    #[serde(default)]
+    hidden_truth: Option<String>,
+    #[serde(default = "default_secs")]
+    duration_seconds: i64,
+    #[serde(default)]
+    state_changes: Vec<Value>,
+    /// Observer id to what they perceive instead; "" means they notice nothing.
+    #[serde(default)]
+    observers: BTreeMap<String, String>,
+}
+
+fn default_secs() -> i64 {
+    30
+}
+
+fn resolve_tool() -> ToolDef {
+    ToolDef {
+        name: "resolve".into(),
+        description: "Record what actually happens for every attempted action.".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "outcomes": {
+                    "type": "array",
+                    "description": "One entry per attempted action, in the order given.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "actor": {"type": "string", "description": "The acting character's id."},
+                            "result": {"type": "string", "enum": ["success", "partial", "failure"]},
+                            "actor_text": {"type": "string", "description": "What the actor experiences, second person, past or present tense, 1-3 sentences."},
+                            "public_text": {"type": "string", "description": "What onlookers present see, third person, using the actor's name. Empty if nobody would notice."},
+                            "hidden_truth": {"type": "string", "description": "Anything true that nobody present perceives. Optional."},
+                            "duration_seconds": {"type": "integer", "description": "How long the action takes in the world."},
+                            "state_changes": {
+                                "type": "array",
+                                "description": "Changes to world state this outcome causes. Use only ids that exist. Ops: {\"op\":\"move_to\",\"entity\":id,\"container\":id} | {\"op\":\"set_prop\",\"entity\":id,\"key\":k,\"value\":v} (value null removes) | {\"op\":\"create\",\"id\":new_id,\"kind\":\"item\",\"name\":n,\"container\":id,\"props\":{\"description\":d}} | {\"op\":\"destroy\",\"entity\":id} | {\"op\":\"rename\",\"entity\":id,\"name\":n}",
+                                "items": {"type": "object"}
+                            },
+                            "observers": {"type": "object", "description": "Optional per-observer text, keyed by character id, overriding public_text. Empty string means that observer notices nothing.", "additionalProperties": {"type": "string"}}
+                        },
+                        "required": ["actor", "result", "actor_text", "public_text", "duration_seconds"]
+                    }
+                },
+                "facts": {"type": "array", "items": {"type": "string"}, "description": "New, lasting facts about the world you established while ruling (names, histories, details). Optional."}
+            },
+            "required": ["outcomes"]
+        }),
+    }
+}
+
+/// Extract the ruling from a tool call, or from JSON in the text as a fallback for
+/// models with weak tool use.
+fn parse_ruling(resp: &tn_llm::CompletionResponse) -> Result<Ruling, String> {
+    if let Some((_, _, input)) = resp.tool_uses().find(|(_, n, _)| *n == "resolve") {
+        return serde_json::from_value(unstring(input.clone()))
+            .map_err(|e| format!("resolve arguments: {e}"));
+    }
+    let text = resp.text();
+    let (Some(a), Some(b)) = (text.find('{'), text.rfind('}')) else {
+        return Err("no resolve tool call".into());
+    };
+    serde_json::from_str(&text[a..=b])
+        .map_err(|e| format!("no resolve tool call, and the text is not a ruling: {e}"))
+}
+
+/// Some models send nested arrays or objects as JSON-encoded strings. Decode any
+/// string that parses as an array or object, recursively.
+fn unstring(v: Value) -> Value {
+    match v {
+        Value::String(s) => {
+            let t = s.trim();
+            if ((t.starts_with('[') && t.ends_with(']'))
+                || (t.starts_with('{') && t.ends_with('}')))
+                && let Ok(inner) = serde_json::from_str::<Value>(t)
+            {
+                return unstring(inner);
+            }
+            Value::String(s)
+        }
+        Value::Array(a) => Value::Array(a.into_iter().map(unstring).collect()),
+        Value::Object(o) => Value::Object(o.into_iter().map(|(k, v)| (k, unstring(v))).collect()),
+        other => other,
+    }
+}
+
+/// Models sometimes name things ("The Crooked Lantern") where an id belongs.
+/// Replace a reference field's value with the id of the one entity that has that
+/// name, when it is not already an id.
+fn names_to_ids(mut v: Value, state: &WorldState) -> Value {
+    const REFS: &[&str] = &[
+        "entity",
+        "container",
+        "item",
+        "character",
+        "exit",
+        "from",
+        "to",
+    ];
+    if let Value::Object(o) = &mut v {
+        for key in REFS {
+            let Some(Value::String(r)) = o.get(*key) else {
+                continue;
+            };
+            if state.get(&EntityId::from(r.as_str())).is_some() {
+                continue;
+            }
+            let norm = |s: &str| {
+                let s = s.trim().trim_matches(['[', ']']).to_lowercase();
+                ["the ", "a ", "an "]
+                    .iter()
+                    .find_map(|a| s.strip_prefix(a).map(str::to_owned))
+                    .unwrap_or(s)
+            };
+            let want = norm(r);
+            let hits: Vec<&EntityId> = state
+                .entities
+                .values()
+                .filter(|e| norm(&e.name) == want)
+                .map(|e| &e.id)
+                .collect();
+            if let [one] = hits.as_slice() {
+                o.insert((*key).to_owned(), Value::String(one.as_str().to_owned()));
+            }
+        }
+    }
+    v
+}
+
+pub struct Resolver {
+    gateway: Arc<Gateway>,
+    rules: String,
+    tone: String,
+    ctx: CallContext,
+}
+
+/// A compact dump of everything at a location, including hidden things, for the
+/// referee only.
+fn truth_at(state: &WorldState, loc: &EntityId) -> String {
+    fn walk(state: &WorldState, id: &EntityId, depth: usize, out: &mut String) {
+        for e in state.contents(id) {
+            let mut props = e.props.clone();
+            props.remove("sheet");
+            props.remove("goals");
+            out.push_str(&format!(
+                "{}- {} [{}] ({:?}) {}\n",
+                "  ".repeat(depth),
+                e.name,
+                e.id,
+                e.kind,
+                serde_json::to_string(&props).unwrap_or_default()
+            ));
+            walk(state, &e.id, depth + 1, out);
+        }
+    }
+    let mut out = String::new();
+    if let Some(l) = state.get(loc) {
+        out.push_str(&format!(
+            "{} [{}]: {}\nContents:\n",
+            l.name,
+            l.id,
+            description(l)
+        ));
+    }
+    walk(state, loc, 0, &mut out);
+    out
+}
+
+impl Resolver {
+    pub fn new(gateway: Arc<Gateway>, rules: String, tone: String, ctx: CallContext) -> Self {
+        Self {
+            gateway,
+            rules,
+            tone,
+            ctx: CallContext {
+                role: "resolver".into(),
+                ..ctx
+            },
+        }
+    }
+
+    /// Resolve every intent submitted at one location in one beat.
+    pub async fn resolve(
+        &self,
+        state: &WorldState,
+        loc: &EntityId,
+        now: WorldTime,
+        intents: &[Submitted],
+        recent: &[String],
+        lore: &[String],
+    ) -> Result<Resolution, SimError> {
+        let mut work = state.clone();
+        let mut res = Resolution::default();
+        let mut pending = Vec::new();
+        for s in intents {
+            match fast_path(&mut work, &s.actor, &s.intent) {
+                Fast::Done(effects, d) => {
+                    res.effects.extend(effects);
+                    res.durations.insert(s.actor.clone(), d);
+                }
+                Fast::NeedsRuling => pending.push(s.clone()),
+            }
+        }
+        if !pending.is_empty() {
+            self.rule(&mut work, loc, now, &pending, recent, lore, &mut res)
+                .await?;
+        }
+        Ok(res)
+    }
+
+    /// How an attempt reads in the log, or (for the referee) with guidance.
+    fn describe_intent(state: &WorldState, s: &Submitted, for_referee: bool) -> String {
+        let who = format!("{} [{}]", name_of(state, &s.actor), s.actor);
+        match &s.intent {
+            Intent::Act { description } => format!("{who} tries to: {description}"),
+            Intent::Use {
+                item,
+                target,
+                description,
+            } => format!(
+                "{who} uses {item}{}{}",
+                target
+                    .as_ref()
+                    .map(|t| format!(" on {t}"))
+                    .unwrap_or_default(),
+                description
+                    .as_ref()
+                    .map(|d| format!(": {d}"))
+                    .unwrap_or_default()
+            ),
+            Intent::Look { at: Some(at) } if for_referee => format!(
+                "{who} looks closely at \"{at}\" (not a listed thing: describe what they see, from the place's description; change nothing)"
+            ),
+            Intent::Look { at: Some(at) } => format!("{who} looks closely at {at}"),
+            other => format!("{who}: {other:?}"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rule(
+        &self,
+        work: &mut WorldState,
+        loc: &EntityId,
+        now: WorldTime,
+        pending: &[Submitted],
+        recent: &[String],
+        lore: &[String],
+        res: &mut Resolution,
+    ) -> Result<(), SimError> {
+        let mut actors = String::new();
+        for s in pending {
+            if let Some(c) = work.get(&s.actor) {
+                let carried: Vec<String> = work
+                    .contents(&s.actor)
+                    .map(|i| format!("{} [{}]", i.name, i.id))
+                    .collect();
+                actors.push_str(&format!(
+                    "{} [{}]\n  Looks: {}\n  Sheet: {}\n  Carrying: {}\n",
+                    c.name,
+                    c.id,
+                    description(c),
+                    c.prop_str("sheet").unwrap_or("").trim(),
+                    if carried.is_empty() {
+                        "nothing".into()
+                    } else {
+                        carried.join(", ")
+                    }
+                ));
+            }
+        }
+        let attempts: Vec<String> = pending
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("{}. {}", i + 1, Self::describe_intent(work, s, true)))
+            .collect();
+        let system = format!(
+            "You are the referee of a shared story world. Characters say what they attempt; you decide what actually happens.\n\n\
+             World rules:\n{}\n\nTone:\n{}\n\n\
+             How to rule:\n\
+             - Judge each attempt by the character's sheet, what they carry, and the situation. A character succeeds only if they plausibly could; asserting success is not enough.\n\
+             - Failure and partial success are normal. Prefer outcomes that keep the story moving (\"yes, but\" or \"no, and\").\n\
+             - Attempts listed together happen at the same moment; rule them together.\n\
+             - Change the world only through state_changes, using ids that exist. Opening a container: set_prop closed=false. Unlocking: set_prop locked=false. Revealing something hidden: set_prop hidden=null. Picking something up: move_to the character.\n\
+             - Do not invent major new places or people. Stay consistent with the established facts and recent events; do not contradict them.\n\
+             - actor_text is addressed to the actor in the second person (\"You...\"). public_text is plain third person about the actor. observers text is addressed to that observer in the second person.\n\
+             - Describe only what each person can perceive. Never decide how anyone other than the actor feels, reacts, speaks or what they do: each character decides that on their own turn.\n\
+             - Describe only the actor's own action and its immediate result, and only within duration_seconds. Don't skip ahead in time or narrate what happens afterwards.\n\
+             - Never write dialogue: no quoted speech in actor_text, public_text or observers. People speak only through their own say actions.\n\
+             - The location listing is complete: nobody else is present and no other portable objects are there unless listed. Don't invent people, drinks, tools or other objects; you may describe fixed scenery from the place's description.\n\
+             Call the resolve tool exactly once.",
+            self.rules.trim(),
+            self.tone.trim()
+        );
+        let user = format!(
+            "Time: {now}\n\nThe location, as it truly is (including things nobody has noticed):\n{}\n\
+             Characters attempting actions:\n{actors}\nEstablished facts about this place:\n{}\n\nRecent events here:\n{}\n\nAttempts:\n{}",
+            truth_at(work, loc),
+            if lore.is_empty() {
+                "(none)".into()
+            } else {
+                lore.join("\n")
+            },
+            if recent.is_empty() {
+                "(none)".into()
+            } else {
+                recent.join("\n")
+            },
+            attempts.join("\n")
+        );
+        let mut req = CompletionRequest::new()
+            .system_cached(system)
+            .user(user)
+            .tool(resolve_tool())
+            .max_tokens(3000);
+
+        const ATTEMPTS: usize = 3;
+        for attempt in 0..ATTEMPTS {
+            let out = self.gateway.complete(&self.ctx, &req).await?;
+            let call = Some(LlmCallId(out.id));
+            let problem = match parse_ruling(&out.response) {
+                Err(e) => e,
+                Ok(ruling) => match self.apply_ruling(work, pending, &ruling, call, res) {
+                    Ok(()) => {
+                        let loc_id = loc.clone();
+                        for f in ruling.facts.into_iter().filter(|f| !f.trim().is_empty()) {
+                            res.facts.push((
+                                LoreFact {
+                                    text: f,
+                                    subjects: vec![],
+                                    location: Some(loc_id.clone()),
+                                    region: None,
+                                    tags: vec![],
+                                },
+                                call,
+                            ));
+                        }
+                        return Ok(());
+                    }
+                    Err(e) => e,
+                },
+            };
+            tracing::warn!(attempt, %problem, "resolver output rejected");
+            if attempt + 1 < ATTEMPTS {
+                req.messages
+                    .push(Message::assistant(out.response.content.clone()));
+                let tool_id = out
+                    .response
+                    .tool_uses()
+                    .next()
+                    .map(|(id, _, _)| id.to_owned());
+                let note = format!(
+                    "That ruling could not be applied: {problem}. Call resolve again with a corrected ruling."
+                );
+                req.messages.push(match tool_id {
+                    Some(id) => Message::tool_results(vec![ContentBlock::ToolResult {
+                        tool_use_id: id,
+                        content: note,
+                        is_error: true,
+                    }]),
+                    None => Message::user(note),
+                });
+            }
+        }
+        // The referee could not produce a usable ruling: nothing happens.
+        for s in pending {
+            res.effects.push(failure(
+                &s.actor,
+                "You try, but nothing comes of it.",
+                format!("{} attempted something; no ruling", name_of(work, &s.actor)),
+            ));
+            res.durations
+                .insert(s.actor.clone(), WorldDuration::secs(10));
+        }
+        Ok(())
+    }
+
+    fn apply_ruling(
+        &self,
+        work: &mut WorldState,
+        pending: &[Submitted],
+        ruling: &Ruling,
+        call: Option<LlmCallId>,
+        res: &mut Resolution,
+    ) -> Result<(), String> {
+        let mut next = work.clone();
+        let mut effects = Vec::new();
+        let mut durations = BTreeMap::new();
+        for s in pending {
+            let Some(o) = ruling.outcomes.iter().find(|o| o.actor == s.actor.as_str()) else {
+                return Err(format!("no outcome for actor {}", s.actor));
+            };
+            let ops: Vec<StateOp> = o
+                .state_changes
+                .iter()
+                .map(|v| {
+                    serde_json::from_value(names_to_ids(v.clone(), &next))
+                        .map_err(|e| format!("state change {v}: {e}"))
+                })
+                .collect::<Result<_, _>>()?;
+            let before = next.clone();
+            next.apply_all(&ops)
+                .map_err(|(i, e)| format!("state change {i} for {}: {e}", s.actor))?;
+            let overrides: BTreeMap<EntityId, String> = o
+                .observers
+                .iter()
+                .map(|(k, v)| (EntityId::from(k.as_str()), v.clone()))
+                .collect();
+            let perceptions =
+                perceive::outcome(&before, &s.actor, &o.actor_text, &o.public_text, &overrides);
+            let d = WorldDuration::secs(o.duration_seconds.clamp(1, 4 * 3600));
+            let summary = format!(
+                "{} ({}): {}",
+                Self::describe_intent(&before, s, false),
+                o.result,
+                o.actor_text
+            );
+            effects.push(Effect {
+                actor: s.actor.clone(),
+                ops,
+                kind: outcome_kind(summary, &o.public_text, o.hidden_truth.clone(), d),
+                visibility: Visibility::Perceivable,
+                perceptions,
+                call,
+            });
+            durations.insert(s.actor.clone(), d);
+        }
+        *work = next;
+        res.effects.extend(effects);
+        res.durations.extend(durations);
+        Ok(())
+    }
+}
+
+/// Text for the resolver's "recent events" list.
+pub fn recent_line(kind: &EventKind, state: &WorldState) -> Option<String> {
+    match kind {
+        EventKind::Speech {
+            speaker,
+            text,
+            volume,
+            ..
+        } => {
+            let verb = match volume {
+                Volume::Whisper => "whispers",
+                Volume::Normal => "says",
+                Volume::Shout => "shouts",
+            };
+            Some(format!("{} {verb}: \"{text}\"", name_of(state, speaker)))
+        }
+        EventKind::Outcome { summary, .. } => Some(summary.clone()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn world() -> WorldState {
+        let wf = tn_world::WorldFile::parse(include_str!("../../../worlds/amulet.toml")).unwrap();
+        let mut s = WorldState::new();
+        s.apply_all(&wf.to_ops()).unwrap();
+        s
+    }
+
+    fn run(state: &mut WorldState, actor: &str, intent: Intent) -> (Vec<Effect>, WorldDuration) {
+        match fast_path(state, &actor.into(), &intent) {
+            Fast::Done(e, d) => (e, d),
+            Fast::NeedsRuling => panic!("expected fast path"),
+        }
+    }
+
+    #[test]
+    fn move_take_give_drop() {
+        let mut s = world();
+        let (e, d) = run(
+            &mut s,
+            "mara",
+            Intent::Move {
+                exit: "tavern door".into(),
+            },
+        );
+        assert_eq!(d, WorldDuration::secs(10));
+        assert_eq!(e[0].ops.len(), 1);
+        // On the way: inside the exit, still counted at the square, not yet in the tavern.
+        assert_eq!(
+            s.get(&"mara".into()).unwrap().container,
+            Some("square_tavern".into())
+        );
+        assert!(perceive::bystanders(&s, &"wren".into()).is_empty());
+        // The engine brings her in when the journey ends.
+        s.apply(&StateOp::MoveTo {
+            entity: "mara".into(),
+            container: "tavern".into(),
+        })
+        .unwrap();
+
+        // The chest is fixed; the amulet is inside a closed chest.
+        let (e, _) = run(
+            &mut s,
+            "mara",
+            Intent::Move {
+                exit: "trapdoor".into(),
+            },
+        );
+        assert!(e[0].ops.len() == 1);
+        s.apply(&StateOp::MoveTo {
+            entity: "mara".into(),
+            container: "cellar".into(),
+        })
+        .unwrap();
+        let (e, _) = run(
+            &mut s,
+            "mara",
+            Intent::Take {
+                item: "chest".into(),
+            },
+        );
+        assert!(e[0].ops.is_empty());
+        let (e, _) = run(
+            &mut s,
+            "mara",
+            Intent::Take {
+                item: "amulet".into(),
+            },
+        );
+        assert!(
+            e[0].ops.is_empty(),
+            "amulet is not visible while the chest is closed"
+        );
+
+        let (e, _) = run(
+            &mut s,
+            "mara",
+            Intent::Take {
+                item: "lantern".into(),
+            },
+        );
+        assert_eq!(
+            e[0].ops,
+            vec![StateOp::MoveTo {
+                entity: "lantern".into(),
+                container: "mara".into()
+            }]
+        );
+        let (_, _) = run(
+            &mut s,
+            "mara",
+            Intent::Drop {
+                item: "lantern".into(),
+            },
+        );
+        assert_eq!(
+            s.get(&"lantern".into()).unwrap().container,
+            Some("cellar".into())
+        );
+    }
+
+    #[test]
+    fn simultaneous_grab_goes_to_one() {
+        let mut s = world();
+        s.apply(&StateOp::MoveTo {
+            entity: "tobin".into(),
+            container: "cellar".into(),
+        })
+        .unwrap();
+        s.apply(&StateOp::MoveTo {
+            entity: "mara".into(),
+            container: "cellar".into(),
+        })
+        .unwrap();
+        let (a, _) = run(
+            &mut s,
+            "mara",
+            Intent::Take {
+                item: "lantern".into(),
+            },
+        );
+        let (b, _) = run(
+            &mut s,
+            "tobin",
+            Intent::Take {
+                item: "lantern".into(),
+            },
+        );
+        assert_eq!(a[0].ops.len(), 1);
+        assert!(b[0].ops.is_empty());
+        assert!(
+            b[0].perceptions[0].text.contains("lantern"),
+            "{}",
+            b[0].perceptions[0].text
+        );
+    }
+
+    #[test]
+    fn freeform_needs_ruling_and_locked_exit_fails() {
+        let mut s = world();
+        assert!(matches!(
+            fast_path(
+                &mut s,
+                &"mara".into(),
+                &Intent::Act {
+                    description: "juggle".into()
+                }
+            ),
+            Fast::NeedsRuling
+        ));
+        s.apply(&StateOp::SetProp {
+            entity: "square_tavern".into(),
+            key: "locked".into(),
+            value: true.into(),
+        })
+        .unwrap();
+        let (e, _) = run(
+            &mut s,
+            "mara",
+            Intent::Move {
+                exit: "square_tavern".into(),
+            },
+        );
+        assert!(e[0].perceptions[0].text.contains("locked"));
+    }
+
+    #[test]
+    fn accepts_outcomes_sent_as_a_json_string() {
+        let resp = tn_llm::mock::MockBackend::tool_call(
+            "resolve",
+            json!({"outcomes": "[{\"actor\": \"mara\", \"result\": \"success\", \"actor_text\": \"Yes.\", \"public_text\": \"\", \"duration_seconds\": 5}]"}),
+        );
+        assert_eq!(parse_ruling(&resp).unwrap().outcomes[0].actor, "mara");
+    }
+
+    #[test]
+    fn looking_at_scenery_goes_to_the_referee() {
+        let mut s = world();
+        let i = Intent::Look {
+            at: Some("the dry stone well".into()),
+        };
+        assert!(matches!(
+            fast_path(&mut s, &"mara".into(), &i),
+            Fast::NeedsRuling
+        ));
+    }
+
+    #[test]
+    fn names_in_state_changes_become_ids() {
+        let s = world();
+        let v = names_to_ids(
+            json!({"op": "move_to", "entity": "the lantern", "container": "The Crooked Lantern"}),
+            &s,
+        );
+        // "lantern" is not a name; "The Crooked Lantern" is the tavern.
+        assert_eq!(v["container"], "tavern");
+        assert_eq!(v["entity"], "the lantern");
+        let v = names_to_ids(
+            json!({"op": "set_prop", "entity": "an iron-bound chest", "key": "closed", "value": false}),
+            &s,
+        );
+        assert_eq!(v["entity"], "chest");
+    }
+
+    #[test]
+    fn parses_ruling_from_text_fallback() {
+        let resp = tn_llm::CompletionResponse {
+            content: vec![ContentBlock::text(
+                "Here: {\"outcomes\": [{\"actor\": \"mara\", \"result\": \"failure\", \"actor_text\": \"No.\", \"public_text\": \"\", \"duration_seconds\": 5}]}",
+            )],
+            stop_reason: tn_llm::StopReason::EndTurn,
+            usage: Default::default(),
+            model: "m".into(),
+        };
+        assert_eq!(parse_ruling(&resp).unwrap().outcomes[0].actor, "mara");
+    }
+}

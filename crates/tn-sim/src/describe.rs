@@ -1,0 +1,303 @@
+//! Deterministic descriptions of what an observer can see, and resolving the names
+//! a mind uses ("the trapdoor", "Tobin") to entities.
+
+use tn_core::{Entity, EntityId, EntityKind, ExitTarget, WorldState};
+
+fn flag(e: &Entity, key: &str) -> bool {
+    e.props.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+pub fn is_hidden(e: &Entity) -> bool {
+    flag(e, "hidden")
+}
+
+pub fn is_fixed(e: &Entity) -> bool {
+    flag(e, "fixed")
+}
+
+/// A container whose contents can be seen and reached.
+pub fn is_open_container(e: &Entity) -> bool {
+    flag(e, "container") && !flag(e, "closed")
+}
+
+/// An entity's description, with the hard line wraps of a TOML multi-line string
+/// joined back into paragraphs.
+pub fn description(e: &Entity) -> String {
+    let text = e.prop_str("description").unwrap_or("").trim();
+    text.split("\n\n")
+        .map(|para| para.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Where a character is standing: its direct container if that is a location.
+pub fn location_of<'a>(state: &'a WorldState, who: &EntityId) -> Option<&'a Entity> {
+    state.location_of(who).and_then(|l| state.get(l))
+}
+
+/// Characters at a location, in id order.
+pub fn characters_at<'a>(state: &'a WorldState, loc: &EntityId) -> Vec<&'a Entity> {
+    state
+        .contents(loc)
+        .filter(|e| e.kind == EntityKind::Character)
+        .collect()
+}
+
+/// Items an observer at `loc` can see: loose, unhidden items and the unhidden
+/// contents of open containers.
+pub fn visible_items<'a>(state: &'a WorldState, loc: &EntityId) -> Vec<&'a Entity> {
+    let mut out = Vec::new();
+    for e in state.contents(loc) {
+        if e.kind != EntityKind::Item || is_hidden(e) {
+            continue;
+        }
+        out.push(e);
+        if is_open_container(e) {
+            out.extend(state.contents(&e.id).filter(|c| !is_hidden(c)));
+        }
+    }
+    out
+}
+
+pub fn exits_at<'a>(state: &'a WorldState, loc: &EntityId) -> Vec<&'a Entity> {
+    state
+        .contents(loc)
+        .filter(|e| e.kind == EntityKind::Exit)
+        .collect()
+}
+
+/// Everything `observer` can refer to: what is visible where they stand, plus
+/// what they carry.
+pub fn reachable<'a>(state: &'a WorldState, observer: &EntityId) -> Vec<&'a Entity> {
+    let mut out: Vec<&Entity> = Vec::new();
+    if let Some(loc) = location_of(state, observer) {
+        out.push(loc);
+        out.extend(characters_at(state, &loc.id));
+        out.extend(visible_items(state, &loc.id));
+        out.extend(exits_at(state, &loc.id));
+    }
+    for held in state.contents(observer) {
+        out.push(held);
+        if is_open_container(held) {
+            out.extend(state.contents(&held.id));
+        }
+    }
+    out
+}
+
+fn normalize(s: &str) -> String {
+    let s = s.trim().to_lowercase();
+    let s = s.trim_matches(|c: char| !c.is_alphanumeric());
+    for article in ["the ", "a ", "an "] {
+        if let Some(rest) = s.strip_prefix(article) {
+            return rest.to_owned();
+        }
+    }
+    s.to_owned()
+}
+
+/// Resolve a reference from a mind to an entity the observer can reach: exact id
+/// first, then exact name, then a unique partial name match.
+pub fn find(state: &WorldState, observer: &EntityId, reference: &str) -> Option<EntityId> {
+    let candidates = reachable(state, observer);
+    let r = reference.trim();
+    let r = r
+        .strip_prefix('[')
+        .unwrap_or(r)
+        .strip_suffix(']')
+        .unwrap_or(r);
+    if let Some(e) = candidates.iter().find(|e| e.id.as_str() == r) {
+        return Some(e.id.clone());
+    }
+    let want = normalize(r);
+    if want.is_empty() {
+        return None;
+    }
+    if let Some(e) = candidates.iter().find(|e| normalize(&e.name) == want) {
+        return Some(e.id.clone());
+    }
+    let partial: Vec<_> = candidates
+        .iter()
+        .filter(|e| {
+            let n = normalize(&e.name);
+            n.contains(&want) || want.contains(&n)
+        })
+        .collect();
+    match partial.as_slice() {
+        [one] => Some(one.id.clone()),
+        _ => None,
+    }
+}
+
+fn exit_label(state: &WorldState, exit: &Entity) -> String {
+    let dir = exit
+        .prop_str("direction")
+        .map(|d| format!(" ({d})"))
+        .unwrap_or_default();
+    let dest = match &exit.target {
+        Some(ExitTarget::Location { id }) => state
+            .get(id)
+            .map(|l| format!(", to {}", l.name))
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    format!("{}{dir}{dest} [{}]", exit.name, exit.id)
+}
+
+/// What a character sees on looking around. Ids are in brackets so a mind can
+/// refer to things exactly.
+pub fn look_around(state: &WorldState, observer: &EntityId) -> String {
+    let Some(loc) = location_of(state, observer) else {
+        return "You are nowhere.".into();
+    };
+    let mut out = format!("{} [{}]\n{}", loc.name, loc.id, description(loc));
+    let people: Vec<String> = characters_at(state, &loc.id)
+        .into_iter()
+        .filter(|c| &c.id != observer)
+        .map(|c| format!("{} [{}]: {}", c.name, c.id, description(c)))
+        .collect();
+    if !people.is_empty() {
+        out.push_str("\nPeople here:\n- ");
+        out.push_str(&people.join("\n- "));
+    }
+    let items: Vec<String> = visible_items(state, &loc.id)
+        .into_iter()
+        .map(|i| format!("{} [{}]", i.name, i.id))
+        .collect();
+    if !items.is_empty() {
+        out.push_str("\nYou notice: ");
+        out.push_str(&items.join(", "));
+    }
+    let exits: Vec<String> = exits_at(state, &loc.id)
+        .into_iter()
+        .map(|e| exit_label(state, e))
+        .collect();
+    if !exits.is_empty() {
+        out.push_str("\nWays out:\n- ");
+        out.push_str(&exits.join("\n- "));
+    }
+    out
+}
+
+/// What a character sees on looking at one thing.
+pub fn look_at(state: &WorldState, observer: &EntityId, target: &EntityId) -> String {
+    let Some(e) = state.get(target) else {
+        return "You don't see that here.".into();
+    };
+    if e.kind == EntityKind::Location {
+        return look_around(state, observer);
+    }
+    let mut out = format!("{} [{}]: {}", e.name, e.id, description(e));
+    match e.kind {
+        EntityKind::Exit => out = format!("{}. {}", exit_label(state, e), description(e)),
+        EntityKind::Character => {
+            let worn: Vec<String> = e
+                .equipped
+                .values()
+                .filter_map(|i| state.get(i))
+                .map(|i| i.name.clone())
+                .collect();
+            if !worn.is_empty() {
+                out.push_str(&format!(" Wearing or holding: {}.", worn.join(", ")));
+            }
+        }
+        _ => {
+            if flag(e, "container") {
+                if flag(e, "closed") {
+                    let lock = if flag(e, "locked") { " and locked" } else { "" };
+                    out.push_str(&format!(" It is closed{lock}."));
+                } else {
+                    let inside: Vec<String> = state
+                        .contents(&e.id)
+                        .filter(|c| !is_hidden(c))
+                        .map(|c| format!("{} [{}]", c.name, c.id))
+                        .collect();
+                    if inside.is_empty() {
+                        out.push_str(" It is open and empty.");
+                    } else {
+                        out.push_str(&format!(" It is open. Inside: {}.", inside.join(", ")));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A short list of what the observer carries.
+pub fn inventory_line(state: &WorldState, who: &EntityId) -> String {
+    let items: Vec<String> = state
+        .contents(who)
+        .map(|i| format!("{} [{}]", i.name, i.id))
+        .collect();
+    if items.is_empty() {
+        "You are carrying nothing.".into()
+    } else {
+        format!("You are carrying: {}.", items.join(", "))
+    }
+}
+
+pub fn name_of(state: &WorldState, id: &EntityId) -> String {
+    state
+        .get(id)
+        .map(|e| e.name.clone())
+        .unwrap_or_else(|| id.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tn_core::StateOp;
+
+    fn world() -> WorldState {
+        let wf = tn_world::WorldFile::parse(include_str!("../../../worlds/amulet.toml")).unwrap();
+        let mut s = WorldState::new();
+        s.apply_all(&wf.to_ops()).unwrap();
+        s
+    }
+
+    #[test]
+    fn hidden_and_closed_things_are_not_visible() {
+        let mut s = world();
+        s.apply(&StateOp::MoveTo {
+            entity: "mara".into(),
+            container: "cellar".into(),
+        })
+        .unwrap();
+        let text = look_around(&s, &"mara".into());
+        assert!(text.contains("[chest]") && text.contains("[lantern]"));
+        assert!(!text.contains("amulet"), "{text}");
+        assert!(look_at(&s, &"mara".into(), &"chest".into()).contains("closed and locked"));
+        assert_eq!(find(&s, &"mara".into(), "the amulet"), None);
+
+        s.apply(&StateOp::SetProp {
+            entity: "chest".into(),
+            key: "closed".into(),
+            value: false.into(),
+        })
+        .unwrap();
+        assert_eq!(
+            find(&s, &"mara".into(), "silver amulet"),
+            Some("amulet".into())
+        );
+    }
+
+    #[test]
+    fn find_by_id_name_and_partial() {
+        let s = world();
+        let mara: EntityId = "mara".into();
+        assert_eq!(
+            find(&s, &mara, "[square_tavern]"),
+            Some("square_tavern".into())
+        );
+        assert_eq!(find(&s, &mara, "Wren"), Some("wren".into()));
+        assert_eq!(find(&s, &mara, "tavern door"), Some("square_tavern".into()));
+        assert_eq!(find(&s, &mara, "lockpick"), Some("lockpicks".into()));
+        assert_eq!(find(&s, &mara, "Tobin"), None, "Tobin is in the tavern");
+        let look = look_around(&s, &mara);
+        assert!(
+            look.contains("Wren [wren]") && look.contains("to The Crooked Lantern [square_tavern]")
+        );
+        assert!(!look.contains("Mara Venn"));
+    }
+}

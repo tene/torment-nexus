@@ -1,0 +1,270 @@
+# Milestone 1: "The Amulet". Six places, a locked chest, conflicting goals.
+#
+#   shrine
+#     |
+#   square --- tavern
+#     |          | (trapdoor)
+#   forest     cellar
+#     \          /  (old tunnel)
+#      `-- tower
+#
+# Mara wants the amulet taken to the tower. Tobin has been paid to stop it
+# leaving the village. Wren just has a letter to deliver.
+
+[world]
+name = "The Amulet"
+start_secs = 28800   # day 1, 08:00
+rules = """
+A small, low-magic fantasy village. People are ordinary: no spells, no monsters.
+Locks need keys, crowbars or a lot of noise. Anyone can try anything a normal
+person could; the outcome depends on the situation, who is watching and what
+they carry. Violence is possible but risky and draws attention.
+"""
+tone = """
+Grounded, character-driven, a little wry. Violence can happen but is not
+described in gory detail.
+"""
+
+# ---- Places ----
+
+[[location]]
+id = "square"
+name = "Village Square"
+description = """
+A cobbled square around a dry stone well. Market stalls are still shuttered.
+The tavern's sign creaks to the east, a path climbs north to a small shrine, and
+a dirt road leaves the village westward into the forest.
+"""
+
+[[location]]
+id = "tavern"
+name = "The Crooked Lantern"
+description = """
+A low-beamed tavern smelling of woodsmoke and spilled ale. A few tables, a long
+bar, and behind it a trapdoor set into the floor with an iron ring.
+"""
+
+[[location]]
+id = "cellar"
+name = "Tavern Cellar"
+description = """
+A cold cellar of barrels and sacks, lit by a single grate. In the far wall a
+bricked-up arch has crumbled enough to show a dark, old tunnel beyond.
+"""
+
+[[location]]
+id = "shrine"
+name = "Hillside Shrine"
+description = """
+A small open shrine to the harvest saints: a stone altar with a copper offering
+bowl, candles in niches, and a view down over the village roofs.
+"""
+
+[[location]]
+id = "forest"
+name = "Forest Road"
+description = """
+A rutted road under tall pines, quiet except for birds. It runs east back to the
+village and climbs west toward a lone tower on the hill.
+"""
+
+[[location]]
+id = "tower"
+name = "Hilltop Tower"
+description = """
+A ruined watchtower of grey stone at the top of the hill. Its door hangs open.
+From here the whole valley is visible. This is where the amulet is meant to go.
+"""
+
+# ---- Ways between them ----
+
+[[exit]]
+id = "square_tavern"
+from = "square"
+to = "tavern"
+name = "the tavern door"
+direction = "east"
+back = "the door to the square"
+back_direction = "west"
+travel_secs = 10
+
+[[exit]]
+id = "square_shrine"
+from = "square"
+to = "shrine"
+name = "the path up to the shrine"
+direction = "north"
+back = "the path down to the square"
+back_direction = "south"
+travel_secs = 120
+
+[[exit]]
+id = "square_forest"
+from = "square"
+to = "forest"
+name = "the forest road"
+direction = "west"
+back = "the road back to the village"
+back_direction = "east"
+travel_secs = 600
+
+[[exit]]
+id = "trapdoor"
+from = "tavern"
+to = "cellar"
+name = "the trapdoor behind the bar"
+direction = "down"
+back = "the cellar ladder"
+back_direction = "up"
+travel_secs = 15
+
+[[exit]]
+id = "tunnel"
+from = "cellar"
+to = "tower"
+name = "the old tunnel"
+direction = "through the broken arch"
+back = "the tunnel down to the village"
+back_direction = "down"
+travel_secs = 1200
+
+[[exit]]
+id = "hill_road"
+from = "forest"
+to = "tower"
+name = "the hill road"
+direction = "west, uphill"
+back = "the hill road down to the forest"
+back_direction = "east, downhill"
+travel_secs = 900
+
+# ---- Characters ----
+
+[[character]]
+id = "mara"
+name = "Mara Venn"
+in = "square"
+description = "A wiry woman in a travel-stained green cloak, a satchel over one shoulder."
+sheet = """
+A courier and occasional burglar in her thirties. Quick hands, good at talking
+her way past people, poor in a straight fight. Carries a lockpick set she is
+only middling with.
+"""
+goals = """
+Your employer, a scholar, needs the silver amulet carried to the ruined tower on
+the hill before nightfall. You were told it is kept in a chest in the cellar of
+the Crooked Lantern tavern. You don't know where the chest's key is, but
+villagers say the shrine keeper looks after people's keys. Avoid trouble with
+the locals if you can.
+"""
+
+[[character]]
+id = "tobin"
+name = "Tobin Hale"
+in = "tavern"
+description = "A broad-shouldered man with a short beard and a merchant's good boots, nursing a drink."
+sheet = """
+A former caravan guard, now hired muscle. Strong, patient, observant, not much of
+a talker. Carries a cudgel under his coat.
+"""
+goals = """
+The Merchants' Guild has paid you to make sure the silver amulet in the tavern
+cellar does not leave the village. Someone may come for it today. Watch for
+strangers, find out what they want, and stop them, preferably without a public
+fight. If you can get the amulet into your own hands, even better. Don't reveal
+who hired you.
+"""
+
+[[character]]
+id = "wren"
+name = "Wren"
+in = "square"
+description = "A freckled youth with ink-stained fingers and a sealed letter tucked in their belt."
+sheet = "A village errand-runner, curious and chatty, who knows everyone's business."
+goals = "Deliver the sealed letter in your belt to Sister Ada at the shrine, then go about your day."
+
+[[character]]
+id = "hollis"
+name = "Hollis"
+in = "tavern"
+mind = "npc"
+description = "The tavern keeper: aproned, red-faced, wiping the same mug over and over."
+sheet = """
+Runs the Crooked Lantern. Friendly but protective of his cellar, which he keeps
+customers out of. He knows an old chest is down there but not what is in it.
+"""
+goals = "Keep the tavern running, sell drinks, and keep strangers out of the cellar."
+
+[[character]]
+id = "ada"
+name = "Sister Ada"
+in = "shrine"
+mind = "npc"
+description = "An elderly woman in a plain grey habit, tending the candles."
+sheet = """
+Keeper of the shrine. Kind, sharp-eyed, and a terrible liar. Villagers leave
+spare keys with her; she hides them under the offering bowl. She will help
+someone with an honest reason.
+"""
+goals = "Tend the shrine and help villagers. Don't hand keys to strangers without a good reason."
+
+# ---- Things ----
+
+[[item]]
+id = "letter"
+name = "a sealed letter"
+description = "A letter sealed with blue wax, addressed to Sister Ada."
+in = "wren"
+
+[[item]]
+id = "lockpicks"
+name = "a lockpick set"
+description = "A roll of thin steel picks and tension wrenches."
+in = "mara"
+
+[[item]]
+id = "cudgel"
+name = "a cudgel"
+description = "A short, heavy wooden club."
+in = "tobin"
+
+[[item]]
+id = "chest"
+name = "an iron-bound chest"
+description = "A heavy oak chest bound in iron, with a sturdy lock. Too heavy to carry."
+in = "cellar"
+props = { container = true, closed = true, locked = true, key = "iron_key", fixed = true }
+
+[[item]]
+id = "amulet"
+name = "a silver amulet"
+description = "A tarnished silver amulet on a fine chain, set with a pale blue stone."
+in = "chest"
+
+[[item]]
+id = "offering_bowl"
+name = "a copper offering bowl"
+description = "A wide copper bowl on the altar, holding a few coins and dried flowers."
+in = "shrine"
+props = { fixed = true }
+
+[[item]]
+id = "iron_key"
+name = "an iron key"
+description = "A heavy old iron key with a tag reading 'Lantern cellar'."
+in = "shrine"
+props = { hidden = true, hidden_note = "Under the offering bowl on the altar." }
+
+[[item]]
+id = "lantern"
+name = "a hooded lantern"
+description = "A small oil lantern with a sliding shutter."
+in = "cellar"
+
+# ---- When the scenario ends ----
+
+[[watcher]]
+id = "amulet_at_tower"
+description = "The amulet reaches the hilltop tower."
+when = [{ entity = "amulet", at = "tower" }]
+effect = "end_scenario"

@@ -10,14 +10,16 @@ branched.
 
 ## Status
 
-Phase 0 (the skeleton) is in place. There is no simulation yet.
+Phase 1 (the engine) runs the first scenario, [worlds/amulet.toml](worlds/amulet.toml), from the command line, and `tn serve` browses the log in a web page that updates live.
 
 | Crate | What it does |
 | --- | --- |
 | `tn-core` | Ids, events, state ops and the state fold, perception records, world time |
 | `tn-store` | SQLite akashic record: append-only events, branches and forks, snapshots, perspectives, the LLM call log |
 | `tn-llm` | Provider-neutral requests, Anthropic and OpenAI-compatible adapters, the metered gateway (budgets, rate limits, retries, logging) |
-| `tn-sim` | The `Mind` trait and a scripted mind for tests |
+| `tn-world` | World files (TOML): places, exits, items, characters, watchers; import into the store |
+| `tn-sim` | Minds (LLM agent loop, NPCs, scripted), the resolver, perception rules, and the scheduler |
+| `tn-web` | Read-only web log browser: filters, character views, per-event perceptions, LLM call drill-down, live updates |
 | `tn` | The command line |
 
 ## Try it
@@ -30,7 +32,18 @@ export ANTHROPIC_API_KEY=...          # or whatever variables your backends name
 ./target/release/tn ask "Describe a tavern in one sentence."   # one metered, logged call
 ./target/release/tn budget            # spend against each cap
 ./target/release/tn calls             # recent calls; `tn call <id>` prints one in full
+
+./target/release/tn import worlds/amulet.toml
+./target/release/tn run --world "The Amulet" --max-usd 2 --minds   # --max-beats N, --minutes N
+./target/release/tn log --world "The Amulet" --character mara      # what Mara experienced
+./target/release/tn log --world "The Amulet" --all                 # everything, hidden truths included
+./target/release/tn serve                                          # log browser at http://127.0.0.1:8080/
 ```
+
+`tn run` requires `--max-usd`. It stops when a watcher ends the scenario, the
+cap or a budget is hit, or a beat or world-time limit is reached; running again
+continues from where it stopped. To run on a local model, point the `player`,
+`location` and `resolver` roles at an Ollama or other OpenAI-compatible profile.
 
 `tn ask` uses the `ask` role, caps its own spend at $0.25 (`--max-usd`), and
 counts against the daily and monthly caps in `torment.toml` ($10 and $300 by

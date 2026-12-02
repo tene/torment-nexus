@@ -242,6 +242,26 @@ impl Store {
         Ok(w)
     }
 
+    /// Store the definition a world was imported from (opaque JSON to the store).
+    pub async fn set_world_definition(&self, world: WorldId, json: &str) -> Result<()> {
+        sqlx::query("UPDATE worlds SET definition = ? WHERE id = ?")
+            .bind(json)
+            .bind(world.to_string())
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn world_definition(&self, world: WorldId) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar::<_, Option<String>>("SELECT definition FROM worlds WHERE id = ?")
+                .bind(world.to_string())
+                .fetch_optional(self.pool())
+                .await?
+                .flatten(),
+        )
+    }
+
     pub async fn worlds(&self) -> Result<Vec<World>> {
         let rows = sqlx::query("SELECT id, name, created_at_ms FROM worlds ORDER BY created_at_ms")
             .fetch_all(self.pool())
