@@ -22,6 +22,14 @@ impl Names {
         ))
     }
 
+    /// A character or other entity by id or (case-insensitive) name.
+    pub fn find(&self, r: &str) -> Option<EntityId> {
+        self.0
+            .iter()
+            .find(|(id, name)| id.as_str() == r || name.eq_ignore_ascii_case(r))
+            .map(|(id, _)| id.clone())
+    }
+
     pub fn of(&self, id: &EntityId) -> String {
         self.0.get(id).cloned().unwrap_or_else(|| id.to_string())
     }

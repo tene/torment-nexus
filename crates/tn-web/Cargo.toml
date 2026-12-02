@@ -13,6 +13,7 @@ serde_json.workspace = true
 tn-core.workspace = true
 tn-llm.workspace = true
 tn-store.workspace = true
+tn-story.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 ulid.workspace = true

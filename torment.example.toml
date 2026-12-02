@@ -79,3 +79,14 @@ monthly_usd = 300.0
 # scope = "role:worldbuild"   # global, role:<name>, world:<id>, branch:<id>, actor:<id>, run:<id>
 # period = "daily"            # daily, monthly, total
 # usd = 2.5
+
+# ---- Stories: how `tn story --render` narrates ----
+
+[story]
+person = "third"         # first, third
+tense = "past"           # past, present
+interiority = "medium"   # low, medium, high
+guide = ""               # free-form style guidance
+# Your own content profile, added to each world's tone section. Anything beyond
+# it is summarized rather than described.
+content = ""

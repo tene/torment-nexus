@@ -30,6 +30,7 @@ pub fn router(store: Store) -> Router {
         .route("/b/{branch}/stream", get(stream))
         .route("/e/{event}", get(event_detail))
         .route("/call/{id}", get(call_detail))
+        .route("/s/{branch}/{character}", get(story_page))
         .with_state(store)
 }
 
@@ -92,6 +93,12 @@ select, button { font:inherit; padding:4px 8px; background:var(--chip); color:va
 .muted { color:var(--muted); }
 pre { background:var(--chip); padding:10px; border-radius:6px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px; }
 .live { font:12px system-ui, sans-serif; color:var(--muted); }
+.prose { font-size:17px; line-height:1.65; margin:0 0 4px; max-width:40em; }
+.curtain { margin:0 0 14px; font:13px system-ui, sans-serif; }
+.curtain summary { color:var(--muted); cursor:pointer; }
+.scene { margin-bottom:28px; }
+#here { scroll-margin-top:12px; }
+.switch { font:13px system-ui, sans-serif; }
 @media (max-width: 640px) { .log td.t, .log td.k { display:none; } }
 "#;
 
@@ -446,6 +453,23 @@ async fn branch_log(
             .map(|k| option(k, k, f.kind().as_deref() == Some(*k))),
     );
 
+    let readers: Vec<String> = {
+        let mut cs: Vec<_> = state
+            .entities
+            .values()
+            .filter(|e| e.kind == EntityKind::Character)
+            .collect();
+        cs.sort_by(|a, b| a.name.cmp(&b.name));
+        cs.iter()
+            .map(|c| {
+                format!(
+                    "<a href='/s/{branch}/{}'>{}</a>",
+                    url_enc(c.id.as_str()),
+                    esc(&c.name)
+                )
+            })
+            .collect()
+    };
     let qs = f.query_string();
     let body = format!(
         "<h1>{} · {}</h1>\
@@ -479,6 +503,11 @@ async fn branch_log(
         head,
         if qs.is_empty() { "" } else { "&" },
         qs
+    );
+    let body = body.replacen(
+        "</h1>",
+        &format!("</h1><p>Read the story as: {}</p>", readers.join(" · ")),
+        1,
     );
     Ok(page(&format!("{world} · {}", b.label), &body))
 }
@@ -615,6 +644,108 @@ async fn call_detail(
         esc(&serde_json::to_string_pretty(&c.request)?)
     ));
     Ok(page("LLM call", &body))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StoryQuery {
+    /// World time in ms: mark the scene containing it.
+    t: Option<i64>,
+}
+
+/// A character's story: rendered prose where it exists, the raw perspective where
+/// it doesn't, with switching to another character at the same world time and the
+/// events behind each paragraph. Rendering itself costs money, so it happens from
+/// the command line (`tn story --render`), never from this read-only page.
+async fn story_page(
+    State(store): State<Store>,
+    Path((branch, character)): Path<(String, String)>,
+    Query(q): Query<StoryQuery>,
+) -> WebResult<Html<String>> {
+    let branch: BranchId = branch
+        .parse()
+        .map_err(|_| WebError("not a branch id".into()))?;
+    let who = EntityId::from(character.as_str());
+    let (_, state) = store.head_state(branch).await?;
+    let me = state
+        .get(&who)
+        .filter(|e| e.kind == EntityKind::Character)
+        .ok_or_else(|| WebError("no such character".into()))?;
+    let names = Names::from_state(&state);
+    let mut others: Vec<_> = state
+        .entities
+        .values()
+        .filter(|e| e.kind == EntityKind::Character && e.id != who)
+        .collect();
+    others.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let scenes = tn_story::scenes(&store, branch, &who, &tn_story::SceneRules::default()).await?;
+    let here =
+        q.t.and_then(|t| tn_story::scene_at(&scenes, tn_core::WorldTime(t)));
+    let mut body = format!(
+        "<h1>{}</h1><p class=muted><a href='/b/{branch}'>Log</a> · {} scenes. Each scene links to the same moment in another character's story.</p>",
+        esc(&me.name),
+        scenes.len()
+    );
+    if scenes.is_empty() {
+        body.push_str("<p class=muted>Nothing has happened to this character yet.</p>");
+    }
+    for s in &scenes {
+        let place = s.location.as_ref().map(|l| names.of(l)).unwrap_or_default();
+        let switch: Vec<String> = others
+            .iter()
+            .map(|o| {
+                format!(
+                    "<a href='/s/{branch}/{}?t={}#here'>{}</a>",
+                    url_enc(o.id.as_str()),
+                    s.start().0,
+                    esc(&o.name)
+                )
+            })
+            .collect();
+        body.push_str(&format!(
+            "<section class=scene{}><h2>Scene {} <span class=muted>· {} · {}</span></h2><p class='muted switch'>Meanwhile: {}</p>",
+            if here == Some(s.index) { " id=here" } else { "" },
+            s.index + 1,
+            s.start(),
+            esc(&place),
+            switch.join(" · ")
+        ));
+        match store
+            .render(branch, &who, None, s.first_seq(), s.last_seq())
+            .await?
+        {
+            Some(r) => {
+                for p in &r.paragraphs {
+                    let mut curtain = String::new();
+                    for id in &p.events {
+                        if let Some(ev) = store.event(*id).await? {
+                            curtain.push_str(&event_row(&ev, &names));
+                        }
+                    }
+                    body.push_str(&format!(
+                        "<p class=prose>{}</p><details class=curtain><summary>behind the curtain</summary><table class=log><tbody>{curtain}</tbody></table>{}</details>",
+                        esc(&p.text),
+                        r.call.map(|c| format!("<p class=muted>Narrated by <a href='/call/{c}'>this call</a>.</p>")).unwrap_or_default()
+                    ));
+                }
+            }
+            None => {
+                body.push_str("<p class=muted>Not narrated yet (<code>tn story --render</code>). What they experienced:</p><table class=log><tbody>");
+                for it in &s.items {
+                    body.push_str(&format!(
+                        "<tr><td class=t>{}</td><td class=s><a href='/e/{}'>#{}</a></td><td class=x>{}</td></tr>",
+                        it.time,
+                        it.event,
+                        it.seq,
+                        esc(&it.line())
+                    ));
+                }
+                body.push_str("</tbody></table>");
+            }
+        }
+        body.push_str("</section>");
+    }
+    Ok(page(&me.name, &body))
 }
 
 #[cfg(test)]
