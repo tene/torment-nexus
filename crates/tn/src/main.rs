@@ -352,6 +352,8 @@ async fn main() -> Result<()> {
             }
             let mut app = tn_web::App::new(store, gateway, password);
             app.generation_max_usd = cfg.web.generation_max_usd;
+            app.story_style = cfg.story.style.clone();
+            app.story_content = cfg.story.content.clone();
             axum::serve(listener, tn_web::app(app)).await?;
             Ok(())
         }

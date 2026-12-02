@@ -22,6 +22,7 @@ use tn_core::{
 };
 use tn_store::{EventQuery, Store};
 
+mod inspect;
 mod runs;
 mod worlds;
 
@@ -38,6 +39,7 @@ pub fn app(app: App) -> Router {
     read_routes()
         .merge(worlds::routes())
         .merge(runs::routes())
+        .merge(inspect::routes())
         .with_state(app)
 }
 
@@ -49,6 +51,10 @@ fn read_routes() -> Router<App> {
         .route("/e/{event}", get(event_detail))
         .route("/call/{id}", get(call_detail))
         .route("/s/{branch}/{character}", get(story_page))
+        .route(
+            "/s/{branch}/{character}/narrate",
+            axum::routing::post(narrate),
+        )
 }
 
 struct WebError(String);
@@ -548,7 +554,8 @@ async fn branch_log(
     let body = body.replacen(
         "</h1>",
         &format!(
-            "</h1>{controls}<p>Read the story as: {}</p>",
+            "</h1>{controls}<p><a href='/b/{branch}/world'>Look around the world</a></p>\
+             <p>Read the story as: {}</p>",
             readers.join(" · ")
         ),
         1,
@@ -701,13 +708,15 @@ struct StoryQuery {
 /// events behind each paragraph. Rendering itself costs money, so it happens from
 /// the command line (`tn story --render`), never from this read-only page.
 async fn story_page(
-    State(store): State<Store>,
+    State(app): State<App>,
+    headers: axum::http::HeaderMap,
     Path((branch, character)): Path<(String, String)>,
     Query(q): Query<StoryQuery>,
 ) -> WebResult<Html<String>> {
     let branch: BranchId = branch
         .parse()
         .map_err(|_| WebError("not a branch id".into()))?;
+    let store = app.store.clone();
     let who = EntityId::from(character.as_str());
     let (_, state) = store.head_state(branch).await?;
     let me = state
@@ -730,6 +739,27 @@ async fn story_page(
         esc(&me.name),
         scenes.len()
     );
+    let mut unrendered = 0;
+    for sc in &scenes {
+        if store
+            .render(branch, &who, None, sc.first_seq(), sc.last_seq())
+            .await?
+            .is_none()
+        {
+            unrendered += 1;
+        }
+    }
+    if unrendered > 0 && app.gateway.is_some() && app.signed_in(&headers) {
+        body.push_str(&format!(
+            "<form class=runbox method=post action='/s/{branch}/{}/narrate'>\
+             {unrendered} scene(s) not narrated yet. Narrate the next \
+             <input type=number name=max_scenes value=3 min=1 max=50 style='width:4em'> \
+             with a cap of $<input type=number name=max_usd value=0.5 min=0.01 step=0.01 style='width:5em'> \
+             <button class=primary>Narrate</button></form>{}",
+            url_enc(who.as_str()),
+            worlds::WORKING
+        ));
+    }
     if scenes.is_empty() {
         body.push_str("<p class=muted>Nothing has happened to this character yet.</p>");
     }
@@ -795,6 +825,78 @@ async fn story_page(
         body.push_str("</section>");
     }
     Ok(page(&me.name, &body))
+}
+
+#[derive(serde::Deserialize)]
+struct NarrateForm {
+    max_usd: String,
+    #[serde(default)]
+    max_scenes: String,
+}
+
+/// Narrate a character's next unrendered scenes, under a spending cap, with the
+/// server's story style. Slow: the page waits for it.
+async fn narrate(
+    State(app): State<App>,
+    headers: axum::http::HeaderMap,
+    Path((branch, character)): Path<(String, String)>,
+    axum::Form(f): axum::Form<NarrateForm>,
+) -> WebResult<axum::response::Response> {
+    let back = format!("/s/{branch}/{}", url_enc(&character));
+    if let Err(r) = app.gate(&headers, &back) {
+        return Ok(r);
+    }
+    let gw = app
+        .gateway
+        .clone()
+        .ok_or_else(|| WebError("narration needs a model: check torment.toml".into()))?;
+    let usd: f64 = f
+        .max_usd
+        .trim()
+        .parse()
+        .ok()
+        .filter(|u: &f64| u.is_finite() && *u > 0.0)
+        .ok_or_else(|| WebError("the cap must be a positive number of dollars".into()))?;
+    let max_scenes: usize = match f.max_scenes.trim() {
+        "" => 3,
+        n => n
+            .parse()
+            .map_err(|_| WebError("the number of scenes must be a whole number".into()))?,
+    };
+    let branch: BranchId = branch
+        .parse()
+        .map_err(|_| WebError("not a branch id".into()))?;
+    let b = app.store.branch(branch).await?;
+    let wf = tn_world::load_definition(&app.store, b.world).await?;
+    let profile = [wf.world.tone.trim(), app.story_content.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let run = ulid::Ulid::new().to_string();
+    gw.add_cap(tn_llm::Cap {
+        scope: format!("run:{run}"),
+        period: tn_llm::Period::Total,
+        usd,
+    })?;
+    let who = EntityId::from(character.as_str());
+    let ctx = tn_llm::CallContext::default()
+        .world(b.world.to_string())
+        .branch(branch.to_string())
+        .actor(who.to_string())
+        .run(run);
+    let narrator = tn_story::Narrator::new(gw, ctx);
+    tn_story::story(
+        &app.store,
+        Some(&narrator),
+        branch,
+        &who,
+        &app.story_style,
+        &profile,
+        max_scenes,
+    )
+    .await?;
+    Ok(axum::response::Redirect::to(&back).into_response())
 }
 
 #[cfg(test)]

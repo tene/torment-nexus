@@ -51,6 +51,14 @@ island", "make the officer an NPC"), and import it. Each generation is capped at
 `[web] generation_max_usd` ($2 by default). The format is documented in
 [docs/world-format.md](docs/world-format.md).
 
+Signed in, a world's log page can also start a run (with its own spending cap
+and an optional beat limit) and pause it between beats. **Look around the
+world** walks from place to place showing everything as it is now, hidden things
+included, and what each character sees; from there you can add, rename,
+describe, move and delete things and set their properties. Each edit is a
+logged event from a human. A character's story page can narrate their next
+unrendered scenes, under a cap you set.
+
 `tn run` and `tn story --render` require `--max-usd`. Narration style (person, tense,
 interiority, a style guide) and your own content profile live under `[story]` in
 `torment.toml`; the world's `tone` is its content profile.

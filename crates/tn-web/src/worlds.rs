@@ -37,6 +37,10 @@ pub struct App {
     pub generation_max_usd: f64,
     /// Simulations running in this server, by branch.
     pub(crate) runs: crate::runs::Runs,
+    /// How stories are narrated from the story pages.
+    pub story_style: tn_story::Style,
+    /// Content guidance for narration, added to each world's own tone.
+    pub story_content: String,
 }
 
 impl App {
@@ -48,6 +52,8 @@ impl App {
             session: String::new(),
             generation_max_usd: 2.0,
             runs: Default::default(),
+            story_style: Default::default(),
+            story_content: String::new(),
         }
     }
 
@@ -59,6 +65,8 @@ impl App {
             session: ulid::Ulid::new().to_string(),
             generation_max_usd: 2.0,
             runs: Default::default(),
+            story_style: Default::default(),
+            story_content: String::new(),
         }
     }
 
@@ -184,7 +192,7 @@ async fn logout() -> Response {
 }
 
 /// Disable the buttons and say so while a slow request runs.
-const WORKING: &str = "<p id=working>Working… the model can take a minute or two.</p>\
+pub(crate) const WORKING: &str = "<p id=working>Working… the model can take a minute or two.</p>\
 <script>document.querySelectorAll('form.gen').forEach(f=>f.addEventListener('submit',()=>{\
 f.querySelectorAll('button').forEach(b=>setTimeout(()=>b.disabled=true,0));\
 document.getElementById('working').style.display='block';}));</script>";
