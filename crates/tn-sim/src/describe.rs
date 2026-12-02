@@ -85,7 +85,7 @@ pub fn reachable<'a>(state: &'a WorldState, observer: &EntityId) -> Vec<&'a Enti
     out
 }
 
-fn normalize(s: &str) -> String {
+pub(crate) fn normalize(s: &str) -> String {
     let s = s.trim().to_lowercase();
     let s = s.trim_matches(|c: char| !c.is_alphanumeric());
     for article in ["the ", "a ", "an "] {
@@ -127,6 +127,22 @@ pub fn find(state: &WorldState, observer: &EntityId, reference: &str) -> Option<
         [one] => Some(one.id.clone()),
         _ => None,
     }
+}
+
+/// Whether something at `loc` answers to `reference`, visible or not: hidden,
+/// inside a closed container, or held by someone there. Used so the referee
+/// never improvises a second copy of something that is already here.
+pub fn exists_at(state: &WorldState, loc: &EntityId, reference: &str) -> bool {
+    let want = normalize(reference.trim().trim_matches(['[', ']']));
+    if want.is_empty() {
+        return false;
+    }
+    state.entities.values().any(|e| {
+        e.kind == EntityKind::Item && state.location_of(&e.id) == Some(loc) && {
+            let n = normalize(&e.name);
+            e.id.as_str() == reference.trim() || n == want || n.contains(&want) || want.contains(&n)
+        }
+    })
 }
 
 fn exit_label(state: &WorldState, exit: &Entity) -> String {

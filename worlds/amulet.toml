@@ -20,6 +20,7 @@ Locks need keys, crowbars or a lot of noise. Anyone can try anything a normal
 person could; the outcome depends on the situation, who is watching and what
 they carry. Violence is possible but risky and draws attention.
 """
+improvise = "mundane"   # strict, mundane or free: may the referee add everyday objects?
 tone = """
 Grounded, character-driven, a little wry. Violence can happen but is not
 described in gory detail.
