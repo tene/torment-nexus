@@ -1,12 +1,12 @@
 # Milestone 1: "The Amulet". Seven places, a locked chest, conflicting goals.
 #
-#   shrine
-#     |
+#                   shrine
+#                     |
 #   guild house --- square --- tavern
-#     |          | (trapdoor)
-#   forest     cellar
-#     \          /  (old tunnel)
-#      `-- tower
+#                     |          | (trapdoor)
+#                   forest     cellar
+#                     \          /  (old tunnel)
+#                      `-- tower
 #
 # Mara wants the amulet taken to the tower. Tobin has been paid to stop it
 # leaving the village, and reports to the Guild's factor over a pair of sending

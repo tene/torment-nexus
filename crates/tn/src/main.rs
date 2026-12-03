@@ -97,7 +97,8 @@ enum Cmd {
         #[arg(long)]
         minds: bool,
     },
-    /// Serve the read-only web log browser.
+    /// Serve the web UI: the log browser and story reader, and (with a
+    /// password) world generation.
     Serve {
         /// Address to listen on. Keep it on localhost unless you mean to share it.
         #[arg(long, default_value = "127.0.0.1:8080")]
@@ -350,11 +351,31 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Serve { addr } => {
+            let password = std::env::var("TN_WEB_PASSWORD")
+                .ok()
+                .filter(|p| !p.is_empty())
+                .or(cfg.web.password.clone())
+                .filter(|p| !p.is_empty());
+            let gateway = match Gateway::from_config(&cfg.llm, Arc::new(store.clone())).await {
+                Ok(g) => Some(Arc::new(g)),
+                Err(e) => {
+                    eprintln!("World generation is off: {e}");
+                    None
+                }
+            };
             let listener = tokio::net::TcpListener::bind(&addr)
                 .await
                 .with_context(|| format!("binding {addr}"))?;
-            eprintln!("Serving the log browser (read-only) at http://{addr}/");
-            axum::serve(listener, tn_web::router(store)).await?;
+            if password.is_some() {
+                eprintln!("Serving at http://{addr}/ (sign in to generate and import worlds)");
+            } else {
+                eprintln!(
+                    "Serving at http://{addr}/ (read-only; set TN_WEB_PASSWORD or [web] password to make worlds)"
+                );
+            }
+            let mut app = tn_web::App::new(store, gateway, password);
+            app.generation_max_usd = cfg.web.generation_max_usd;
+            axum::serve(listener, tn_web::app(app)).await?;
             Ok(())
         }
         Cmd::Story {

@@ -142,3 +142,191 @@ async fn story_page_shows_prose_curtain_and_switching() {
     let (_, log) = get_text(&app, &format!("/b/{}", b.id)).await;
     assert!(log.contains(&format!("/s/{}/wren", b.id)));
 }
+
+mod worldgen {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use axum::http::header;
+    use tn_llm::mock::MockBackend;
+    use tn_llm::{Gateway, LlmBackend, LlmConfig, MemorySink};
+
+    use super::*;
+
+    const CONFIG: &str = r#"
+[backends.mock]
+type = "openai_compatible"
+base_url = "http://unused/v1"
+
+[models.m]
+backend = "mock"
+model = "mock"
+price_per_mtok = { input = 0.0, output = 0.0 }
+max_output_tokens = 16000
+
+[roles]
+worldbuild = "m"
+
+[budget]
+daily_usd = 10.0
+monthly_usd = 300.0
+"#;
+
+    const ISLAND: &str = r#"[world]
+name = "Storm Island"
+
+[[location]]
+id = "rock"
+name = "The Rock"
+description = "A wet rock."
+
+[[character]]
+id = "keeper"
+name = "The Keeper"
+in = "rock"
+description = "An old keeper."
+"#;
+
+    async fn send(app: &Router, req: Request<Body>) -> (StatusCode, HeaderMapOut, String) {
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 22)
+            .await
+            .unwrap();
+        (status, headers, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+    type HeaderMapOut = axum::http::HeaderMap;
+
+    fn form(uri: &str, cookie: &str, body: &str) -> Request<Body> {
+        Request::post(uri)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::COOKIE, cookie)
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    }
+
+    fn enc(s: &str) -> String {
+        s.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn read_only_without_a_password() {
+        let store = Store::open_in_memory().await.unwrap();
+        let app = router(store);
+        let (status, body) = get_text(&app, "/new").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.contains("TN_WEB_PASSWORD"));
+    }
+
+    #[tokio::test]
+    async fn describe_generate_revise_edit_and_import() {
+        let store = Store::open_in_memory().await.unwrap();
+        let mock = Arc::new(MockBackend::new("mock"));
+        mock.push_text(&format!("```toml\n{ISLAND}```"), 10, 10);
+        let revised = ISLAND.replace("A wet rock.", "A wet rock with a gull on it.");
+        mock.push_text(&format!("```toml\n{revised}```"), 10, 10);
+        let cfg: LlmConfig = toml::from_str(CONFIG).unwrap();
+        let mut backends: HashMap<String, Arc<dyn LlmBackend>> = HashMap::new();
+        backends.insert("mock".into(), mock.clone());
+        let gw = Arc::new(
+            Gateway::with_backends(&cfg, backends, Arc::new(MemorySink::default()))
+                .await
+                .unwrap(),
+        );
+        let app = app(App::new(store.clone(), Some(gw), Some("sesame".into())));
+
+        // Signed out: sent to sign in. A wrong password is refused.
+        let (status, headers, _) =
+            send(&app, Request::get("/new").body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(
+            headers[header::LOCATION]
+                .to_str()
+                .unwrap()
+                .starts_with("/login")
+        );
+        let (status, _, _) = send(&app, form("/login", "", "password=nope&next=%2Fnew")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (_, headers, _) = send(&app, form("/login", "", "password=sesame&next=%2Fnew")).await;
+        let cookie = headers[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        assert_eq!(headers[header::LOCATION], "/new");
+
+        // Describe and generate.
+        let (status, headers, _) = send(
+            &app,
+            form("/new", &cookie, "description=A+lighthouse+on+a+rock"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let draft = headers[header::LOCATION].to_str().unwrap().to_owned();
+        let (_, _, page) = send(
+            &app,
+            Request::get(&draft)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert!(page.contains("Loads: 1 locations, 1 characters"), "{page}");
+        assert!(page.contains("Storm Island"));
+
+        // Revise by instruction.
+        let body = format!(
+            "action=revise&description=x&toml={}&instructions={}",
+            enc(ISLAND),
+            enc("add a gull")
+        );
+        send(&app, form(&draft, &cookie, &body)).await;
+        let last = serde_json::to_string(mock.requests.lock().unwrap().last().unwrap()).unwrap();
+        assert!(last.contains("add a gull"));
+        let id = draft.trim_start_matches("/draft/");
+        assert!(
+            store
+                .draft(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .toml
+                .contains("gull")
+        );
+
+        // A hand edit that breaks it is saved with the problem, and can't be imported.
+        let broken = ISLAND.replace("in = \"rock\"", "in = \"sea\"");
+        let body = format!("action=import&description=x&toml={}", enc(&broken));
+        let (status, headers, _) = send(&app, form(&draft, &cookie, &body)).await;
+        assert_eq!(
+            headers[header::LOCATION].to_str().unwrap(),
+            draft,
+            "{status}"
+        );
+        let d = store.draft(id).await.unwrap().unwrap();
+        assert!(d.problem.unwrap().contains("sea"));
+        assert!(store.worlds().await.unwrap().is_empty());
+
+        // Fixed by hand, it imports and opens the new world's log.
+        let body = format!("action=import&description=x&toml={}", enc(ISLAND));
+        let (_, headers, _) = send(&app, form(&draft, &cookie, &body)).await;
+        assert!(
+            headers[header::LOCATION]
+                .to_str()
+                .unwrap()
+                .starts_with("/b/")
+        );
+        let worlds = store.worlds().await.unwrap();
+        assert_eq!(worlds.len(), 1);
+        assert_eq!(worlds[0].name, "Storm Island");
+        assert!(store.draft(id).await.unwrap().unwrap().world.is_some());
+    }
+}

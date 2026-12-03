@@ -1,0 +1,445 @@
+//! Making worlds from the web UI: describe a world, let the model write the
+//! world file, review and edit it, regenerate or revise it by instruction, then
+//! import it.
+//!
+//! Everything here changes the record or spends money, so it needs the
+//! password. Without one configured, these pages say how to enable them and
+//! the rest of the UI stays read-only.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{FromRef, Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Form, extract::Query};
+use serde::Deserialize;
+use tn_llm::{CallContext, Cap, Gateway, Period};
+use tn_store::{Store, WorldDraft};
+use tn_world::generate::{self, check};
+
+use super::{WebResult, esc, page};
+
+const COOKIE: &str = "tn_session";
+
+/// What the web UI runs with.
+#[derive(Clone)]
+pub struct App {
+    pub store: Store,
+    /// For world generation. Without one, drafts can still be written by hand.
+    pub gateway: Option<Arc<Gateway>>,
+    /// Required to change anything. Without one, the UI is read-only.
+    password: Option<String>,
+    /// The session cookie value, fresh each time the server starts.
+    session: String,
+    /// Spending cap for each generate, regenerate or revise.
+    pub generation_max_usd: f64,
+}
+
+impl App {
+    pub fn read_only(store: Store) -> Self {
+        Self {
+            store,
+            gateway: None,
+            password: None,
+            session: String::new(),
+            generation_max_usd: 2.0,
+        }
+    }
+
+    pub fn new(store: Store, gateway: Option<Arc<Gateway>>, password: Option<String>) -> Self {
+        Self {
+            store,
+            gateway,
+            password: password.filter(|p| !p.is_empty()),
+            session: ulid::Ulid::new().to_string(),
+            generation_max_usd: 2.0,
+        }
+    }
+
+    fn signed_in(&self, headers: &HeaderMap) -> bool {
+        self.password.is_some()
+            && headers
+                .get_all(header::COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(';'))
+                .filter_map(|kv| kv.trim().split_once('='))
+                .any(|(k, v)| k == COOKIE && v == self.session)
+    }
+
+    /// Ok if signed in, otherwise the page to show instead.
+    fn gate(&self, headers: &HeaderMap, next: &str) -> Result<(), Response> {
+        if self.signed_in(headers) {
+            return Ok(());
+        }
+        if self.password.is_none() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                page(
+                    "Read-only",
+                    "<h1>Read-only</h1><p>Making and changing worlds needs a password. Set <code>TN_WEB_PASSWORD</code> \
+                     in the environment (or <code>[web] password</code> in <code>torment.toml</code>) and restart \
+                     <code>tn serve</code>.</p>",
+                ),
+            )
+                .into_response());
+        }
+        Err(Redirect::to(&format!("/login?next={}", urlencode(next))).into_response())
+    }
+}
+
+impl FromRef<App> for Store {
+    fn from_ref(app: &App) -> Store {
+        app.store.clone()
+    }
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Only local paths, so a login link can't send someone elsewhere.
+fn safe_next(next: Option<&str>) -> String {
+    match next {
+        Some(n) if n.starts_with('/') && !n.starts_with("//") => n.to_owned(),
+        _ => "/".into(),
+    }
+}
+
+pub(crate) fn routes() -> Router<App> {
+    Router::new()
+        .route("/login", get(login_page).post(login))
+        .route("/logout", post(logout))
+        .route("/new", get(new_page).post(create))
+        .route("/drafts", get(drafts_page))
+        .route("/draft/{id}", get(draft_page).post(draft_action))
+}
+
+#[derive(Deserialize)]
+struct Next {
+    next: Option<String>,
+}
+
+async fn login_page(Query(q): Query<Next>) -> Html<String> {
+    page(
+        "Sign in",
+        &format!(
+            "<h1>Sign in</h1><form method=post action='/login'><input type=hidden name=next value='{}'>\
+             <label for=pw>Password</label><input type=password id=pw name=password autofocus>\
+             <div class=actions><button class=primary>Sign in</button></div></form>",
+            esc(&safe_next(q.next.as_deref()))
+        ),
+    )
+}
+
+#[derive(Deserialize)]
+struct LoginForm {
+    password: String,
+    next: Option<String>,
+}
+
+async fn login(State(app): State<App>, Form(f): Form<LoginForm>) -> Response {
+    let ok = app.password.as_deref().is_some_and(|p| p == f.password);
+    if !ok {
+        return (
+            StatusCode::UNAUTHORIZED,
+            page(
+                "Sign in",
+                "<h1>Sign in</h1><p class=problem>Wrong password.</p><p><a href='/login'>Try again</a></p>",
+            ),
+        )
+            .into_response();
+    }
+    let mut resp = Redirect::to(&safe_next(f.next.as_deref())).into_response();
+    let cookie = format!(
+        "{COOKIE}={}; Path=/; HttpOnly; SameSite=Strict",
+        app.session
+    );
+    if let Ok(v) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    resp
+}
+
+async fn logout() -> Response {
+    let mut resp = Redirect::to("/").into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static("tn_session=; Path=/; Max-Age=0"),
+    );
+    resp
+}
+
+/// Disable the buttons and say so while a slow request runs.
+const WORKING: &str = "<p id=working>Working… the model can take a minute or two.</p>\
+<script>document.querySelectorAll('form.gen').forEach(f=>f.addEventListener('submit',()=>{\
+f.querySelectorAll('button').forEach(b=>setTimeout(()=>b.disabled=true,0));\
+document.getElementById('working').style.display='block';}));</script>";
+
+async fn new_page(State(app): State<App>, headers: HeaderMap) -> Response {
+    if let Err(r) = app.gate(&headers, "/new") {
+        return r;
+    }
+    let note = if app.gateway.is_some() {
+        "Describe the world you want: the setting, who is in it, what they want, and what should make it interesting. \
+         The model writes a world file you can review, edit and revise before importing."
+    } else {
+        "No model is configured for generation, so this starts an empty draft to write by hand. Configure a \
+         <code>worldbuild</code> role in <code>torment.toml</code> to generate."
+    };
+    page(
+        "New world",
+        &format!(
+            "<h1>New world</h1><p class=muted>{note}</p><form class=gen method=post action='/new'>\
+             <label for=d>Description</label>\
+             <textarea class=prose-in id=d name=description rows=8 required placeholder='A lighthouse on a storm-bound island. \
+             The keeper is hiding a shipwreck survivor; a customs officer arrives to search the island...'></textarea>\
+             <div class=actions><button class=primary>Generate</button></div></form>{WORKING}"
+        ),
+    )
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct NewForm {
+    description: String,
+}
+
+async fn create(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(f): Form<NewForm>,
+) -> WebResult<Response> {
+    if let Err(r) = app.gate(&headers, "/new") {
+        return Ok(r);
+    }
+    let draft = app.store.create_draft(f.description.trim()).await?;
+    if app.gateway.is_some() {
+        regenerate(&app, &draft, f.description.trim(), None, None).await?;
+    }
+    Ok(Redirect::to(&format!("/draft/{}", draft.id)).into_response())
+}
+
+/// Generate (or revise) and save the result, keeping the text even if it
+/// doesn't load.
+async fn regenerate(
+    app: &App,
+    draft: &WorldDraft,
+    description: &str,
+    current: Option<&str>,
+    instructions: Option<&str>,
+) -> WebResult<()> {
+    let Some(gw) = &app.gateway else {
+        return Err("No model is configured for world generation.".into());
+    };
+    let run = format!("worldgen:{}:{}", draft.id, ulid::Ulid::new());
+    gw.add_cap(Cap {
+        scope: format!("run:{run}"),
+        period: Period::Total,
+        usd: app.generation_max_usd,
+    })
+    .map_err(|e| e.to_string())?;
+    let ctx = CallContext::default().run(run);
+    match generate::generate(gw, &ctx, description, current, instructions).await {
+        Ok(g) => {
+            app.store
+                .update_draft(&draft.id, description, &g.toml, g.problem.as_deref())
+                .await?;
+        }
+        Err(e) => {
+            // Keep what was there and say what went wrong.
+            let toml = current.unwrap_or(&draft.toml);
+            app.store
+                .update_draft(
+                    &draft.id,
+                    description,
+                    toml,
+                    Some(&format!("Generation failed: {e}")),
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn drafts_page(State(app): State<App>, headers: HeaderMap) -> WebResult<Response> {
+    if let Err(r) = app.gate(&headers, "/drafts") {
+        return Ok(r);
+    }
+    let mut body = String::from("<h1>Drafts</h1><p><a href='/new'>New world</a></p>");
+    let drafts = app.store.drafts().await?;
+    if drafts.is_empty() {
+        body.push_str("<p class=muted>No drafts yet.</p>");
+    }
+    body.push_str("<ul>");
+    for d in drafts {
+        let name = tn_world::WorldFile::parse(&d.toml)
+            .map(|w| w.world.name)
+            .unwrap_or_else(|_| "(untitled)".into());
+        let status = match (&d.world, &d.problem) {
+            (Some(_), _) => "imported",
+            (None, Some(_)) => "doesn't load yet",
+            (None, None) => "ready to import",
+        };
+        let about: String = d.description.chars().take(140).collect();
+        body.push_str(&format!(
+            "<li><a href='/draft/{}'>{}</a> <span class=muted>{status} · {}</span></li>",
+            d.id,
+            esc(&name),
+            esc(&about)
+        ));
+    }
+    body.push_str("</ul>");
+    Ok(page("Drafts", &body).into_response())
+}
+
+async fn draft_page(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> WebResult<Response> {
+    if let Err(r) = app.gate(&headers, &format!("/draft/{id}")) {
+        return Ok(r);
+    }
+    let Some(d) = app.store.draft(&id).await? else {
+        return Ok((
+            StatusCode::NOT_FOUND,
+            page("Not found", "<p>No such draft.</p>"),
+        )
+            .into_response());
+    };
+    let status = match &d.problem {
+        Some(p) if p.starts_with("Generation failed") => format!("<p class=problem>{}</p>", esc(p)),
+        Some(p) => format!("<p class=problem>This doesn't load yet: {}</p>", esc(p)),
+        None => match tn_world::WorldFile::parse(&d.toml) {
+            Ok(w) => format!(
+                "<p class=ok>Loads: {} locations, {} characters, {} items, {} channels, {} watchers.</p>",
+                w.locations.len(),
+                w.characters.len(),
+                w.items.len(),
+                w.channels.len(),
+                w.watchers.len()
+            ),
+            Err(_) => String::new(),
+        },
+    };
+    let imported = d
+        .world
+        .as_ref()
+        .map(|w| {
+            format!(
+                "<p class=ok>Imported as a world (id <code>{}</code>). Importing again makes another copy.</p>",
+                esc(w)
+            )
+        })
+        .unwrap_or_default();
+    let gen_note = if app.gateway.is_some() {
+        ""
+    } else {
+        "<p class=muted>No model is configured, so regenerating and revising are unavailable.</p>"
+    };
+    let body = format!(
+        "<h1>Draft world</h1>{imported}{status}\
+         <form class=gen method=post action='/draft/{id}'>\
+         <label for=d>Description</label><textarea class=prose-in id=d name=description rows=4>{desc}</textarea>\
+         <label for=t>World file</label><textarea id=t name=toml rows=36 spellcheck=false>{toml}</textarea>\
+         <div class=actions>\
+           <button class=primary name=action value=import>Import</button>\
+           <button name=action value=save>Save and check</button>\
+           <button name=action value=regenerate>Regenerate from description</button>\
+           <button name=action value=delete formnovalidate>Delete draft</button>\
+         </div>\
+         <label for=i>Revise with instructions</label>\
+         <textarea class=prose-in id=i name=instructions rows=3 placeholder='Add a second island reachable at low tide. Make the officer an NPC.'></textarea>\
+         <div class=actions><button name=action value=revise>Revise</button></div>\
+         </form>{gen_note}{WORKING}\
+         <p class=muted>The format is described in <code>docs/world-format.md</code>.</p>",
+        id = esc(&d.id),
+        desc = esc(&d.description),
+        toml = esc(&d.toml),
+    );
+    Ok(page("Draft world", &body).into_response())
+}
+
+#[derive(Deserialize)]
+struct DraftForm {
+    action: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    toml: String,
+    #[serde(default)]
+    instructions: String,
+}
+
+async fn draft_action(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(f): Form<DraftForm>,
+) -> WebResult<Response> {
+    if let Err(r) = app.gate(&headers, &format!("/draft/{id}")) {
+        return Ok(r);
+    }
+    let Some(d) = app.store.draft(&id).await? else {
+        return Ok((
+            StatusCode::NOT_FOUND,
+            page("Not found", "<p>No such draft.</p>"),
+        )
+            .into_response());
+    };
+    // Browsers send CRLF from textareas.
+    let toml = f.toml.replace("\r\n", "\n");
+    let description = f.description.replace("\r\n", "\n");
+    let description = description.trim();
+    let back = Redirect::to(&format!("/draft/{id}")).into_response();
+    match f.action.as_str() {
+        "save" => {
+            let problem = check(&toml).err();
+            app.store
+                .update_draft(&id, description, &toml, problem.as_deref())
+                .await?;
+            Ok(back)
+        }
+        "regenerate" => {
+            regenerate(&app, &d, description, None, None).await?;
+            Ok(back)
+        }
+        "revise" => {
+            regenerate(&app, &d, description, Some(&toml), Some(&f.instructions)).await?;
+            Ok(back)
+        }
+        "import" => match check(&toml) {
+            Err(problem) => {
+                app.store
+                    .update_draft(&id, description, &toml, Some(&problem))
+                    .await?;
+                Ok(back)
+            }
+            Ok(wf) => {
+                app.store
+                    .update_draft(&id, description, &toml, None)
+                    .await?;
+                let (world, branch) = tn_world::import(&app.store, &wf).await?;
+                app.store
+                    .mark_draft_imported(&id, &world.id.to_string())
+                    .await?;
+                Ok(Redirect::to(&format!("/b/{}", branch.id)).into_response())
+            }
+        },
+        "delete" => {
+            app.store.delete_draft(&id).await?;
+            Ok(Redirect::to("/drafts").into_response())
+        }
+        other => Err(format!("unknown action {other}").into()),
+    }
+}

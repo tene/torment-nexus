@@ -98,3 +98,11 @@ guide = ""               # free-form style guidance
 # Your own content profile, added to each world's tone section. Anything beyond
 # it is summarized rather than described.
 content = ""
+
+# ---- Web UI (`tn serve`) ----
+
+[web]
+# Needed to make or change anything from the web UI; without it (or the
+# TN_WEB_PASSWORD environment variable) the UI is read-only.
+# password = "change me"
+generation_max_usd = 2.0   # cap for each world generation or revision

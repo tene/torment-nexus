@@ -17,6 +17,8 @@ use tn_core::{
 };
 use tn_store::{Store, StoreError};
 
+pub mod generate;
+
 #[derive(Debug, Error)]
 pub enum WorldError {
     #[error("world file: {0}")]

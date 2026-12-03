@@ -1,6 +1,6 @@
 [package]
 name = "tn-web"
-description = "Read-only web browser for the akashic record, with live updates"
+description = "Web UI: the akashic record with live updates, and (signed in) world generation"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
@@ -14,10 +14,11 @@ tn-core.workspace = true
 tn-llm.workspace = true
 tn-store.workspace = true
 tn-story.workspace = true
+tn-world.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 ulid.workspace = true
 
 [dev-dependencies]
-tn-world.workspace = true
+toml.workspace = true
 tower = { version = "0.5", features = ["util"] }
