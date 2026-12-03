@@ -10,6 +10,7 @@ pub mod mind;
 pub mod perceive;
 pub mod recognize;
 pub mod resolver;
+pub mod visibility;
 
 pub use engine::{Engine, EngineConfig, StopReason, launch, llm_minds};
 pub use mind::{LlmMind, Mind, MindConfig, ScriptedMind, SimError, TurnContext, TurnOutput};

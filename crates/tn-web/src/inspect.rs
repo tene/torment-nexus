@@ -43,7 +43,16 @@ fn link(branch: BranchId, e: &Entity) -> String {
 
 fn flags(e: &Entity) -> String {
     let mut f = Vec::new();
-    for k in ["hidden", "fixed", "container", "closed", "locked"] {
+    for k in [
+        "hidden",
+        "invisible",
+        "makes_invisible",
+        "sees_invisible",
+        "fixed",
+        "container",
+        "closed",
+        "locked",
+    ] {
         if e.props.get(k).and_then(Value::as_bool) == Some(true) {
             f.push(k);
         }
@@ -248,10 +257,18 @@ fn location_sections(state: &WorldState, branch: BranchId, loc: &Entity) -> Stri
         out.push_str("<h2>People here</h2>");
         for c in people {
             out.push_str(&format!(
-                "<p>{} <span class=muted>· <a href='/s/{branch}/{cid}'>story</a> · \
+                "<p>{}{concealed} <span class=muted>· <a href='/s/{branch}/{cid}'>story</a> · \
                  <a href='/b/{branch}?character={cid}'>as they saw it</a></span></p>\
                  <details><summary class=muted>What {name} sees now</summary><pre>{view}</pre></details>",
                 link(branch, c),
+                concealed = tn_sim::visibility::summary_at(state, &loc.id)
+                    .into_iter()
+                    .find(|l| l.contains(&format!("[{}]", c.id)))
+                    .map(|l| {
+                        let why = l.split_once("] is ").map(|(_, r)| r).unwrap_or(&l);
+                        format!(" <span class=muted>({})</span>", esc(why.trim_end_matches('.')))
+                    })
+                    .unwrap_or_default(),
                 cid = esc(c.id.as_str()),
                 name = esc(&c.name),
                 view = esc(&recognize::for_observer(

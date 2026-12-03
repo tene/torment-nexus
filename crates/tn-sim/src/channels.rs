@@ -108,7 +108,10 @@ pub fn post(
         }
     }
     if let Some(item) = token(state, sender, channel) {
-        for b in perceive::bystanders(state, sender) {
+        for b in perceive::bystanders(state, sender)
+            .into_iter()
+            .filter(|b| crate::visibility::sees(state, b, sender))
+        {
             out.push(PerceptionDraft {
                 observer: b,
                 channel: Sense::Sight,

@@ -76,6 +76,10 @@ Item props:
   sending stone, a radio).
 - `disguise = "<a look>"`: when worn, the wearer appears as this ("a hooded
   stranger") and nobody recognizes them.
+- `makes_invisible = true`: when worn, the wearer is invisible (a ring, a
+  cloak). Taking it off ends it.
+- `sees_invisible = true`: when worn, the wearer sees invisible people (a
+  monocle, a charm).
 
 Fixed scenery that is only looked at can stay in the location's description;
 the referee can describe it, and under `improvise = "mundane"` can bring
@@ -94,7 +98,21 @@ everyday objects into being when someone reaches for them.
 | `knows` | Ids of characters they already know by name. Everyone else is a stranger until introduced. Villagers know each other; newcomers know nobody. |
 | `mind` | `"player"` (the default: a main character with private notes and memory), `"npc"` (a lighter supporting character), or `"none"` (never acts on their own). |
 | `model` | Optional model profile from `torment.toml`, overriding the default for this character. |
-| `props` | Optional extra properties. |
+| `props` | Optional extra properties; see below. |
+
+Character props:
+
+- `hidden = true`: they are in a hiding place, and nobody sees them. Speaking
+  aloud, acting openly or leaving ends it; a whisper doesn't. Others can find
+  them by searching.
+- `invisible = true`: nobody sees them, wherever they go. Others still hear
+  their voice and footsteps.
+- `revealed_to = ["<character id>", ...]`: these people see them anyway.
+- `sees_invisible = true`: they see invisible people.
+
+All of these can change during a story: characters can try to hide, the
+referee rules on searches, spells and noises, and watchers can reveal someone
+when a condition is met.
 
 ## `[[channel]]`
 
@@ -115,7 +133,10 @@ A condition that ends the scenario when it becomes true.
 | --- | --- |
 | `id`, `description` | Required. The description is shown when it fires. |
 | `when` | A list of conditions that must all hold: `{ entity = "<id>", at = "<location id>" }` (the entity is in that location, carried or not), or `{ entity = "<id>", within = "<id>" }` (the entity is inside that location, character or container, at any depth). |
-| `effect` | `"end_scenario"` (the default, and the only one so far). |
+| `effect` | `"end_scenario"` (the default) or `"set_prop"`. |
+| `set` | For `set_prop`: `{ entity = "<id>", key = "<prop>", value = <value> }`, set once when the conditions first hold. Without `value` the property is removed. For example, reveal a stowaway when someone enters the hold: `when = [{ entity = "captain", at = "hold" }]`, `set = { entity = "stowaway", key = "hidden", value = false }`. |
+
+A `set_prop` watcher fires once per run, and doesn't end anything.
 
 ## A good scenario
 
@@ -126,3 +147,5 @@ A condition that ends the scenario when it becomes true.
 - A few items that matter to the goals (a key, a letter, a hidden stash), some
   of them locked, hidden or carried by someone.
 - At least one watcher for the scenario's main outcome.
+- Secrets that can be found: a hidden stowaway, an invisible spy, a trapdoor
+  under the rug.

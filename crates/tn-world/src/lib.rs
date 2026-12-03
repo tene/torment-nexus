@@ -218,9 +218,37 @@ pub struct WatcherDef {
     pub description: String,
     /// All must hold.
     pub when: Vec<ConditionDef>,
-    /// Phase 1 supports `end_scenario`.
+    /// `end_scenario`, or `set_prop` (with `set`).
     #[serde(default = "default_effect")]
     pub effect: String,
+    /// For `set_prop`: the property to set once the conditions hold.
+    #[serde(default)]
+    pub set: Option<SetDef>,
+}
+
+/// A property a watcher sets: `{ entity = "stowaway", key = "hidden", value = false }`.
+/// Without a value, the property is removed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetDef {
+    pub entity: String,
+    pub key: String,
+    #[serde(default)]
+    pub value: Option<toml::Value>,
+}
+
+impl SetDef {
+    pub fn op(&self) -> StateOp {
+        StateOp::SetProp {
+            entity: self.entity.as_str().into(),
+            key: self.key.clone(),
+            value: self
+                .value
+                .as_ref()
+                .map(|v| serde_json::to_value(v).unwrap_or(Value::Null))
+                .unwrap_or(Value::Null),
+        }
+    }
 }
 
 fn default_effect() -> String {
@@ -315,11 +343,34 @@ impl WorldFile {
                     }
                 }
             }
-            if w.effect != "end_scenario" {
-                return Err(WorldError::Invalid(format!(
-                    "watcher {}: unsupported effect {}",
-                    w.id, w.effect
-                )));
+            match (w.effect.as_str(), &w.set) {
+                ("end_scenario", None) => {}
+                ("set_prop", Some(set)) => {
+                    if state.get(&set.entity.as_str().into()).is_none() {
+                        return Err(WorldError::Invalid(format!(
+                            "watcher {} sets a property on unknown entity {}",
+                            w.id, set.entity
+                        )));
+                    }
+                }
+                ("set_prop", None) => {
+                    return Err(WorldError::Invalid(format!(
+                        "watcher {}: set_prop needs set = {{ entity, key, value }}",
+                        w.id
+                    )));
+                }
+                ("end_scenario", Some(_)) => {
+                    return Err(WorldError::Invalid(format!(
+                        "watcher {}: set only goes with effect = \"set_prop\"",
+                        w.id
+                    )));
+                }
+                (other, _) => {
+                    return Err(WorldError::Invalid(format!(
+                        "watcher {}: unsupported effect {other}",
+                        w.id
+                    )));
+                }
             }
         }
         Ok(())
@@ -486,6 +537,52 @@ mod tests {
             in = "nowhere"
         "#;
         assert!(matches!(WorldFile::parse(bad), Err(WorldError::Invalid(_))));
+    }
+
+    #[test]
+    fn set_prop_watchers() {
+        let base = r#"
+            [world]
+            name = "w"
+            [[location]]
+            id = "a"
+            name = "A"
+            description = "."
+            [[character]]
+            id = "sam"
+            name = "Sam"
+            in = "a"
+            description = "."
+            props = { hidden = true }
+            [[watcher]]
+            id = "found"
+            description = "Found."
+            when = [{ entity = "sam", at = "a" }]
+        "#;
+        let ok = format!(
+            "{base}effect = \"set_prop\"\nset = {{ entity = \"sam\", key = \"hidden\", value = false }}\n"
+        );
+        let wf = WorldFile::parse(&ok).unwrap();
+        assert_eq!(
+            wf.watchers[0].set.as_ref().unwrap().op(),
+            StateOp::SetProp {
+                entity: "sam".into(),
+                key: "hidden".into(),
+                value: Value::Bool(false)
+            }
+        );
+        for bad in [
+            format!("{base}effect = \"set_prop\"\n"),
+            format!("{base}set = {{ entity = \"sam\", key = \"hidden\" }}\n"),
+            format!(
+                "{base}effect = \"set_prop\"\nset = {{ entity = \"nobody\", key = \"hidden\" }}\n"
+            ),
+        ] {
+            assert!(
+                matches!(WorldFile::parse(&bad), Err(WorldError::Invalid(_))),
+                "{bad}"
+            );
+        }
     }
 
     #[tokio::test]

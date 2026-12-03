@@ -25,6 +25,7 @@ use crate::describe::{
 };
 use crate::perceive;
 use crate::recognize;
+use crate::visibility;
 pub use tn_world::Improvise;
 
 /// One intent submitted in a beat.
@@ -166,8 +167,21 @@ fn fast_path_with(
     match intent {
         Intent::Say { text, to, volume } => {
             let to = to.as_ref().and_then(|t| find(state, actor, t.as_str()));
+            // Speaking aloud gives a hidden speaker away; a whisper doesn't.
+            let mut ops = if *volume == Volume::Whisper {
+                vec![]
+            } else {
+                visibility::end_hiding(state, actor)
+            };
+            let _ = state.apply_all(&ops);
             let perceptions = perceive::speech(state, actor, text, *volume, to.as_ref());
-            let ops = speech_introductions(state, actor, text, *volume, to.as_ref());
+            ops.extend(speech_introductions(
+                state,
+                actor,
+                text,
+                *volume,
+                to.as_ref(),
+            ));
             Fast::Done(
                 vec![Effect {
                     actor: actor.clone(),
@@ -238,10 +252,12 @@ fn fast_path_with(
             // The traveller is on the way (inside the exit) until the engine
             // brings them in when the journey ends.
             let before = state.clone();
-            let ops = vec![StateOp::MoveTo {
+            // Leaving a hiding place ends the hiding (unseen, as they slip away).
+            let mut ops = visibility::end_hiding(state, actor);
+            ops.push(StateOp::MoveTo {
                 entity: actor.clone(),
                 container: id.clone(),
-            }];
+            });
             if state.apply_all(&ops).is_err() {
                 return fail("You can't go that way.".into());
             }
@@ -350,16 +366,24 @@ fn fast_path_with(
                 return fail(format!("There is nobody called \"{to}\" here."));
             };
             let (iname, rname) = (name_of(state, &id), name_of(state, &rec));
-            let ops = vec![StateOp::MoveTo {
+            // Handing something over gives a hidden giver away.
+            let mut ops = visibility::end_hiding(state, actor);
+            ops.push(StateOp::MoveTo {
                 entity: id,
                 container: rec.clone(),
-            }];
+            });
             let before = state.clone();
             state.apply_all(&ops).expect("held item can be given");
             let mut overrides = BTreeMap::new();
-            overrides.insert(rec, format!("{who} gives you {iname}."));
-            let perceptions = perceive::outcome(
+            let giver = if visibility::sees(state, &rec, actor) {
+                who.clone()
+            } else {
+                "An unseen hand".into()
+            };
+            overrides.insert(rec, format!("{giver} gives you {iname}."));
+            let perceptions = perceive::outcome_across(
                 &before,
+                state,
                 actor,
                 &format!("You give {iname} to {rname}."),
                 &format!("{who} gives {iname} to {rname}."),
@@ -480,6 +504,9 @@ struct RulingOutcome {
     /// Characters who learn the actor's name from this outcome.
     #[serde(default)]
     introduced_to: Vec<String>,
+    /// A hidden actor stays hidden (the action was quiet and unseen).
+    #[serde(default)]
+    stays_hidden: bool,
 }
 
 fn default_secs() -> i64 {
@@ -511,7 +538,8 @@ fn resolve_tool() -> ToolDef {
                                 "items": {"type": "object"}
                             },
                             "observers": {"type": "object", "description": "Optional per-observer text, keyed by character id, overriding public_text. Empty string means that observer notices nothing.", "additionalProperties": {"type": "string"}},
-                            "introduced_to": {"type": "array", "items": {"type": "string"}, "description": "Ids of characters who learn the actor's name from this outcome (shown a name tag, told by someone, recognized from a portrait). Optional; hearing someone say a name is handled automatically."}
+                            "introduced_to": {"type": "array", "items": {"type": "string"}, "description": "Ids of characters who learn the actor's name from this outcome (shown a name tag, told by someone, recognized from a portrait). Optional; hearing someone say a name is handled automatically."},
+                            "stays_hidden": {"type": "boolean", "description": "Only for an actor who is hidden: true if they stay hidden because the action was quiet and unseen. Otherwise acting ends their hiding."}
                         },
                         "required": ["actor", "result", "actor_text", "public_text", "duration_seconds"]
                     }
@@ -732,6 +760,13 @@ fn truth_at(state: &WorldState, loc: &EntityId) -> String {
         ));
     }
     walk(state, loc, 0, &mut out);
+    let concealed = visibility::summary_at(state, loc);
+    if !concealed.is_empty() {
+        out.push_str("Hidden from view:\n");
+        for c in concealed {
+            out.push_str(&format!("- {c}\n"));
+        }
+    }
     out
 }
 
@@ -882,6 +917,7 @@ impl Resolver {
              - Describe only what each person can perceive. Never decide how anyone other than the actor feels, reacts, speaks or what they do: each character decides that on their own turn.\n\
              - Describe only the actor's own action and its immediate result, and only within duration_seconds. Don't skip ahead in time or narrate what happens afterwards.\n\
              - Never write dialogue: no quoted speech in actor_text, public_text or observers. People speak only through their own say actions.\n\
+             - Hiding and invisibility: someone hidden or invisible is unseen by everyone not listed as seeing them. Write public_text as seen by those who can see the actor; give anyone else who would notice something (a door opening by itself, footsteps, a voice) their own observers text without naming the actor, and \"\" for those who notice nothing.              A successful attempt to hide: set_prop hidden=true and revealed_to=[] on the actor (list in revealed_to anyone watching who would still know where they are). Someone spots a hidden or invisible person (a search, a noise, flour on the floor): add the spotter's id to that person's revealed_to, or set hidden=null if everyone can now see them. Magic that turns someone invisible: set_prop invisible=true (null ends it); an item that does it while worn has makes_invisible=true, and one that lets its wearer see the invisible has sees_invisible=true.              A hidden actor's hiding ends when they act openly (attacking, handling things in view, making noise) unless you set stays_hidden.\n\
              - Write people's real names; each observer will read the names of people they don't know as what those people look like. If an outcome lets someone learn the actor's name, list them in introduced_to.\n\
              - The location listing is complete: nobody else is present unless listed, and a portable object exists only if it is listed or you create it now. Any object your outcome hands to someone, sets down or leaves in the scene must be listed or created. You may describe fixed scenery from the place's description.\n\
              Call the resolve tool exactly once.",
@@ -1024,8 +1060,26 @@ impl Resolver {
                 .iter()
                 .map(|(k, v)| (EntityId::from(k.as_str()), v.clone()))
                 .collect();
-            let perceptions =
-                perceive::outcome(&before, &s.actor, &o.actor_text, &o.public_text, &overrides);
+            // Acting openly gives a hidden actor away unless the ruling says
+            // otherwise or settles their hiding itself.
+            let touches_hiding = ops.iter().any(|op| {
+                matches!(op, StateOp::SetProp { entity, key, .. }
+                    if entity == &s.actor && key == visibility::HIDDEN)
+            });
+            if !o.stays_hidden && !touches_hiding {
+                let reveal = visibility::end_hiding(&next, &s.actor);
+                next.apply_all(&reveal)
+                    .map_err(|(i, e)| format!("ending hiding {i} for {}: {e}", s.actor))?;
+                ops.extend(reveal);
+            }
+            let perceptions = perceive::outcome_across(
+                &before,
+                &next,
+                &s.actor,
+                &o.actor_text,
+                &o.public_text,
+                &overrides,
+            );
             let d = WorldDuration::secs(o.duration_seconds.clamp(1, 4 * 3600));
             let summary = format!(
                 "{} ({}): {}",
@@ -1375,5 +1429,167 @@ mod tests {
             model: "m".into(),
         };
         assert_eq!(parse_ruling(&resp).unwrap().outcomes[0].actor, "mara");
+    }
+
+    #[test]
+    fn hiding_on_the_fast_path() {
+        let mut s = world(); // mara and wren in the square
+        let set = |s: &mut WorldState, k: &str, v: Value| {
+            s.apply(&StateOp::SetProp {
+                entity: "mara".into(),
+                key: k.into(),
+                value: v,
+            })
+            .unwrap()
+        };
+        set(&mut s, "hidden", json!(true));
+        // Wren can't see her, so can't hand her anything or look at her.
+        assert_eq!(find(&s, &"wren".into(), "mara"), None);
+        assert!(!look_around(&s, &"wren".into()).contains("Mara"));
+        assert!(look_around(&s, &"mara".into()).contains("You are hidden"));
+
+        // A whisper keeps her hidden; Wren hears an unseen voice.
+        let whisper = Intent::Say {
+            text: "psst".into(),
+            to: Some("wren".into()),
+            volume: Volume::Whisper,
+        };
+        let Fast::Done(e, _) = fast_path(&mut s, &"mara".into(), &whisper) else {
+            panic!()
+        };
+        assert!(e[0].ops.is_empty());
+        assert!(
+            e[0].perceptions
+                .iter()
+                .any(|p| p.text == "An unseen voice whispers to you: \"psst\"")
+        );
+        // Speaking aloud gives her away, and Wren sees who spoke.
+        let say = Intent::Say {
+            text: "Here!".into(),
+            to: None,
+            volume: Volume::Normal,
+        };
+        let Fast::Done(e, _) = fast_path(&mut s, &"mara".into(), &say) else {
+            panic!()
+        };
+        assert!(
+            e[0].perceptions
+                .iter()
+                .any(|p| p.text.contains("Mara Venn says"))
+        );
+        s.apply_all(&e[0].ops).unwrap();
+        assert!(visibility::sees(&s, &"wren".into(), &"mara".into()));
+
+        // Leaving a hiding place ends it.
+        set(&mut s, "hidden", json!(true));
+        let go = Intent::Move {
+            exit: "square_tavern".into(),
+        };
+        let Fast::Done(e, _) = fast_path(&mut s, &"mara".into(), &go) else {
+            panic!()
+        };
+        assert!(
+            e[0].perceptions
+                .iter()
+                .all(|p| p.observer.as_str() == "mara")
+        );
+        assert!(!visibility::is_hidden(s.get(&"mara".into()).unwrap()));
+    }
+
+    #[tokio::test]
+    async fn referee_sees_who_is_hidden_and_acting_reveals() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use tn_llm::mock::MockBackend;
+        use tn_llm::{Gateway, LlmBackend, LlmConfig, MemorySink};
+        let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = prompts.clone();
+        let mock = Arc::new(MockBackend::with_handler("mock", move |req| {
+            let text: String = req
+                .messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .filter_map(|c| match c {
+                    ContentBlock::Text { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            let quiet = text.contains("search quietly");
+            seen.lock().unwrap().push(text);
+            Ok(MockBackend::tool_call(
+                "resolve",
+                json!({"outcomes": [{"actor": "mara", "result": "success", "actor_text": "Done.",
+                    "public_text": "Mara Venn rummages.", "duration_seconds": 5, "stays_hidden": quiet}]}),
+            ))
+        }));
+        let cfg: LlmConfig = toml::from_str(
+            "[backends.mock]\ntype = \"openai_compatible\"\nbase_url = \"http://unused/v1\"\n\
+             [models.m]\nbackend = \"mock\"\nmodel = \"mock\"\nprice_per_mtok = { input = 0.0, output = 0.0 }\n\
+             [roles]\nresolver = \"m\"\n[budget]\ndaily_usd = 1.0\nmonthly_usd = 1.0\n",
+        )
+        .unwrap();
+        let mut backends: HashMap<String, Arc<dyn LlmBackend>> = HashMap::new();
+        backends.insert("mock".into(), mock);
+        let gw = Arc::new(
+            Gateway::with_backends(&cfg, backends, Arc::new(MemorySink::default()))
+                .await
+                .unwrap(),
+        );
+        let r = Resolver::new(gw, String::new(), String::new(), CallContext::default());
+        let mut s = world();
+        s.apply(&StateOp::SetProp {
+            entity: "mara".into(),
+            key: "hidden".into(),
+            value: json!(true),
+        })
+        .unwrap();
+        let act = |d: &str| Submitted {
+            actor: "mara".into(),
+            intent: Intent::Act {
+                description: d.into(),
+            },
+        };
+        let quiet = r
+            .resolve(
+                &s,
+                &"square".into(),
+                WorldTime(0),
+                &[act("search quietly")],
+                &[],
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(
+            prompts.lock().unwrap()[0]
+                .contains("Mara Venn [mara] is hidden; nobody here can see them.")
+        );
+        assert!(quiet.effects[0].ops.is_empty());
+        assert!(
+            quiet.effects[0]
+                .perceptions
+                .iter()
+                .all(|p| p.observer.as_str() == "mara")
+        );
+        let loud = r
+            .resolve(
+                &s,
+                &"square".into(),
+                WorldTime(0),
+                &[act("kick the well")],
+                &[],
+                &[],
+            )
+            .await
+            .unwrap();
+        s.apply_all(&loud.effects[0].ops).unwrap();
+        assert!(!visibility::is_hidden(s.get(&"mara".into()).unwrap()));
+        // Wren saw her come out of hiding.
+        assert!(
+            loud.effects[0]
+                .perceptions
+                .iter()
+                .any(|p| p.observer.as_str() == "wren")
+        );
     }
 }

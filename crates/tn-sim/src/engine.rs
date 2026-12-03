@@ -135,6 +135,8 @@ pub struct Engine {
     now: WorldTime,
     beats: u64,
     events: broadcast::Sender<Event>,
+    /// `set_prop` watchers that have fired in this run.
+    fired: std::collections::BTreeSet<String>,
 }
 
 fn budget_reason(e: &SimError) -> Option<String> {
@@ -184,6 +186,7 @@ impl Engine {
             now,
             beats: 0,
             events,
+            fired: Default::default(),
         })
     }
 
@@ -277,27 +280,87 @@ impl Engine {
 
     fn watcher_fired(&self, state: &WorldState) -> Option<String> {
         self.world.watchers.iter().find_map(|w| {
-            let holds = w.when.iter().all(|c| {
-                let id: EntityId = c.entity.as_str().into();
-                let at_ok = c.at.as_ref().is_none_or(|at| {
-                    state.location_of(&id).map(|l| l.as_str()) == Some(at.as_str())
-                });
-                let within_ok = c.within.as_ref().is_none_or(|w| {
-                    let mut cur = state.get(&id).and_then(|e| e.container.clone());
-                    while let Some(c) = cur {
-                        if c.as_str() == w {
-                            return true;
-                        }
-                        cur = state.get(&c).and_then(|e| e.container.clone());
-                    }
-                    false
-                });
-                state.get(&id).is_some() && at_ok && within_ok
-            });
-            (holds && w.effect == "end_scenario").then(|| w.description.clone())
+            (w.effect == "end_scenario" && watcher_holds(w, state)).then(|| w.description.clone())
         })
     }
 
+    /// Apply `set_prop` watchers whose conditions now hold, once each per run.
+    /// Anyone who can newly see a person because of it notices them.
+    async fn fire_setters(&mut self) -> Result<(), SimError> {
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let due: Vec<(String, tn_core::StateOp, String)> = self
+            .world
+            .watchers
+            .iter()
+            .filter(|w| w.effect == "set_prop" && !self.fired.contains(&w.id))
+            .filter(|w| watcher_holds(w, &state))
+            .filter_map(|w| Some((w.id.clone(), w.set.as_ref()?.op(), w.description.clone())))
+            .collect();
+        for (id, op, description) in due {
+            self.fired.insert(id);
+            let (_, before) = self.store.head_state(self.branch).await?;
+            let mut after = before.clone();
+            if let Err(e) = after.apply(&op) {
+                tracing::warn!(%e, "watcher could not set its property");
+                continue;
+            }
+            let tn_core::StateOp::SetProp { entity, .. } = &op else {
+                continue;
+            };
+            let loc = after.location_of(entity).cloned();
+            let mut perceptions = Vec::new();
+            if after
+                .get(entity)
+                .is_some_and(|e| e.kind == EntityKind::Character)
+            {
+                for b in crate::perceive::bystanders(&after, entity) {
+                    if !crate::visibility::sees(&before, &b, entity)
+                        && crate::visibility::sees(&after, &b, entity)
+                    {
+                        perceptions.push(PerceptionDraft::full(
+                            b,
+                            tn_core::Sense::Sight,
+                            format!("You notice {} here.", name_of(&after, entity)),
+                        ));
+                    }
+                }
+            }
+            let mut draft = EventDraft::new(
+                self.now,
+                EventKind::StateChange(vec![op.clone()]),
+                Visibility::System,
+            );
+            if let Some(l) = loc {
+                draft = draft.at(l);
+            }
+            self.write(draft, perceptions).await?;
+            tracing::info!(watcher = %description, "watcher set a property");
+        }
+        Ok(())
+    }
+}
+
+fn watcher_holds(w: &tn_world::WatcherDef, state: &WorldState) -> bool {
+    w.when.iter().all(|c| {
+        let id: EntityId = c.entity.as_str().into();
+        let at_ok =
+            c.at.as_ref()
+                .is_none_or(|at| state.location_of(&id).map(|l| l.as_str()) == Some(at.as_str()));
+        let within_ok = c.within.as_ref().is_none_or(|w| {
+            let mut cur = state.get(&id).and_then(|e| e.container.clone());
+            while let Some(c) = cur {
+                if c.as_str() == w {
+                    return true;
+                }
+                cur = state.get(&c).and_then(|e| e.container.clone());
+            }
+            false
+        });
+        state.get(&id).is_some() && at_ok && within_ok
+    })
+}
+
+impl Engine {
     /// Run until a stop condition.
     pub async fn run(&mut self) -> Result<StopReason, SimError> {
         self.run_while(&AtomicBool::new(false)).await
@@ -322,6 +385,7 @@ impl Engine {
 
     /// Run one beat. Returns a reason when the run should stop.
     pub async fn step(&mut self) -> Result<Option<StopReason>, SimError> {
+        self.fire_setters().await?;
         let (_, state) = self.store.head_state(self.branch).await?;
         if let Some(reason) = self.watcher_fired(&state) {
             self.meta(MetaEvent::ScenarioEnd {

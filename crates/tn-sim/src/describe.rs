@@ -74,7 +74,11 @@ pub fn reachable<'a>(state: &'a WorldState, observer: &EntityId) -> Vec<&'a Enti
     let mut out: Vec<&Entity> = Vec::new();
     if let Some(loc) = location_of(state, observer) {
         out.push(loc);
-        out.extend(characters_at(state, &loc.id));
+        out.extend(
+            characters_at(state, &loc.id)
+                .into_iter()
+                .filter(|c| crate::visibility::sees(state, observer, &c.id)),
+        );
         out.extend(visible_items(state, &loc.id));
         out.extend(exits_at(state, &loc.id));
     }
@@ -188,7 +192,7 @@ pub fn look_around(state: &WorldState, observer: &EntityId) -> String {
     let mut out = format!("{} [{}]\n{}", loc.name, loc.id, description(loc));
     let people: Vec<String> = characters_at(state, &loc.id)
         .into_iter()
-        .filter(|c| &c.id != observer)
+        .filter(|c| &c.id != observer && crate::visibility::sees(state, observer, &c.id))
         .map(|c| {
             format!(
                 "{}: {}",
@@ -200,6 +204,30 @@ pub fn look_around(state: &WorldState, observer: &EntityId) -> String {
     if !people.is_empty() {
         out.push_str("\nPeople here:\n- ");
         out.push_str(&people.join("\n- "));
+    }
+    if let Some(me) = state.get(observer) {
+        let hidden = crate::visibility::is_hidden(me);
+        let invisible = crate::visibility::is_invisible(state, me);
+        if hidden {
+            out.push_str("\nYou are hidden: nobody here sees you unless they spot you. Speaking aloud, acting openly or leaving ends it; a whisper doesn't.");
+        }
+        if invisible {
+            out.push_str("\nYou are invisible: others can't see you, though they can hear you.");
+        }
+        if hidden || invisible {
+            let spotted: Vec<String> = crate::visibility::revealed_to(me)
+                .iter()
+                .filter_map(|id| state.get(id))
+                .filter(|o| state.location_of(&o.id) == Some(&loc.id))
+                .map(|o| recognize::label(state, observer, o))
+                .collect();
+            if !spotted.is_empty() {
+                out.push_str(&format!(
+                    " These people can see you anyway: {}.",
+                    spotted.join(", ")
+                ));
+            }
+        }
     }
     let items: Vec<String> = visible_items(state, &loc.id)
         .into_iter()
