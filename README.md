@@ -67,6 +67,15 @@ places that end up close together. [worlds/frontier.toml](worlds/frontier.toml)
 is a small settlement surrounded by unexplored country to try it with, and
 each branch has a **Map**.
 
+Rules and progression: the referee can follow a ruleset (narrative, d20 or
+PbtA), roll dice, search rulebooks and reference wikis, keep precedents, and
+hand big rulings to a stronger `review` model. Watchers reward deeds with XP,
+achievements and quests; levels bring choices of perks and skills, made by the
+character or by you on the **Progress** page; and characters can be built from
+catalogs before they enter the story. [worlds/spaceship.toml](worlds/spaceship.toml)
+is a small freighter adrift with three crew whose goals collide (restart the
+reactor, find the stowaway, take the bridge) to try it with.
+
 `tn run` and `tn story --render` require `--max-usd`. Narration style (person, tense,
 interiority, a style guide) and your own content profile live under `[story]` in
 `torment.toml`; the world's `tone` is its content profile.

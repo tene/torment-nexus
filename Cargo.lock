@@ -2200,6 +2200,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
@@ -2273,6 +2274,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tn-core",
  "tn-llm",

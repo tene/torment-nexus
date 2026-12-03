@@ -250,6 +250,30 @@ pub fn arrival(after: &WorldState, mover: &EntityId, from: &str) -> Vec<Percepti
     out
 }
 
+/// A newly built character entering the world (design §11.3): those nearby
+/// see `arrival`; the newcomer takes in where they are.
+pub fn entrance(after: &WorldState, mover: &EntityId, arrival: &str) -> Vec<PerceptionDraft> {
+    let who = name_of(after, mover);
+    let seen = if arrival.trim().is_empty() {
+        format!("{who} arrives.")
+    } else {
+        arrival.trim().to_owned()
+    };
+    let mut out = Vec::new();
+    for b in bystanders(after, mover) {
+        if sees(after, &b, mover) {
+            out.push(draft(&b, Sense::Sight, Fidelity::Full, seen.clone()));
+        }
+    }
+    out.push(draft(
+        mover,
+        Sense::Sight,
+        Fidelity::Full,
+        format!("You enter the story.\n{}", look_around(after, mover)),
+    ));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

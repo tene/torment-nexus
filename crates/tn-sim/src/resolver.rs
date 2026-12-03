@@ -58,6 +58,8 @@ pub struct Resolution {
     pub rolls: Vec<(crate::dice::Roll, String, Option<LlmCallId>)>,
     /// New precedents: (question, answer, sources).
     pub rulings: Vec<(String, String, Vec<String>, Option<LlmCallId>)>,
+    /// Why the ruling was escalated to the review model, if it was.
+    pub reviewed: Option<(String, Option<LlmCallId>)>,
 }
 
 fn outcome_kind(
@@ -650,6 +652,41 @@ fn roll_tool() -> ToolDef {
     }
 }
 
+fn review_tool() -> ToolDef {
+    ToolDef {
+        name: "request_review".into(),
+        description: "Hand this ruling to a more careful referee, instead of resolving it yourself. Only for rulings the world marks for review.".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {"reason": {"type": "string", "description": "Which attempt, and why it needs review."}},
+            "required": ["reason"]
+        }),
+    }
+}
+
+fn wiki_tools() -> [ToolDef; 2] {
+    [
+        ToolDef {
+            name: "wiki_search".into(),
+            description: "Search a reference wiki. Returns page titles with snippets.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {"wiki": {"type": "string", "description": "The wiki's id."}, "query": {"type": "string"}},
+                "required": ["wiki", "query"]
+            }),
+        },
+        ToolDef {
+            name: "wiki_page".into(),
+            description: "Read a page of a reference wiki, by its title.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {"wiki": {"type": "string", "description": "The wiki's id."}, "title": {"type": "string"}},
+                "required": ["wiki", "title"]
+            }),
+        },
+    ]
+}
+
 fn search_tool(name: &str, what: &str) -> ToolDef {
     ToolDef {
         name: name.into(),
@@ -834,6 +871,16 @@ fn sanitize_creates(
     Ok(out)
 }
 
+/// Where a ruling stands with the review step.
+#[derive(Clone, Copy)]
+enum Review<'a> {
+    Off,
+    /// The referee may escalate.
+    Offer,
+    /// The review model is ruling, for this reason.
+    Reviewing(&'a str),
+}
+
 pub struct Resolver {
     improvise: Improvise,
     gateway: Arc<Gateway>,
@@ -846,6 +893,10 @@ pub struct Resolver {
     rule_chunks: Vec<String>,
     /// Where embeddings for rules and precedents are cached.
     cache: Option<Arc<dyn EmbeddingCache + Send + Sync>>,
+    /// Reference wikis the referee may consult.
+    wikis: Option<Arc<crate::wiki::Wikis>>,
+    /// Which rulings go to the review model (from the world file).
+    review: Option<String>,
 }
 
 /// Rules passages shown with every ruling, before any search.
@@ -909,7 +960,22 @@ impl Resolver {
             ruleset: Ruleset::default(),
             rule_chunks: Vec::new(),
             cache: None,
+            wikis: None,
+            review: None,
         }
+    }
+
+    /// Let the referee consult these wikis.
+    pub fn with_wikis(mut self, wikis: Arc<crate::wiki::Wikis>) -> Self {
+        self.wikis = Some(wikis).filter(|w| !w.is_empty());
+        self
+    }
+
+    /// Whether rulings can be escalated: the world says which, and a `review`
+    /// model is configured.
+    fn can_review(&self) -> bool {
+        self.review.as_deref().is_some_and(|r| !r.trim().is_empty())
+            && self.gateway.profile_for_role("review").is_some()
     }
 
     /// Set the mechanics: dice policy, ruleset and rulebook (from the world file).
@@ -917,6 +983,7 @@ impl Resolver {
         self.dice = wf.world.dice;
         self.ruleset = wf.world.ruleset;
         self.rule_chunks = tn_world::rule_chunks(&wf.rulebook, 1200);
+        self.review = wf.world.review.clone();
         self
     }
 
@@ -979,16 +1046,37 @@ impl Resolver {
             }
         }
         if !pending.is_empty() {
-            self.rule(
-                &mut work, loc, now, &pending, recent, lore, precedents, &mut res,
-            )
-            .await?;
+            let rolled = res.rolls.len();
+            let before = work.clone();
+            if let Some(reason) = self
+                .rule(
+                    &mut work, loc, now, &pending, recent, lore, precedents, &mut res, None,
+                )
+                .await?
+            {
+                // Start over with the review model; the first referee's rolls
+                // don't count.
+                res.rolls.truncate(rolled);
+                work = before;
+                self.rule(
+                    &mut work,
+                    loc,
+                    now,
+                    &pending,
+                    recent,
+                    lore,
+                    precedents,
+                    &mut res,
+                    Some(&reason),
+                )
+                .await?;
+            }
         }
         Ok(res)
     }
 
     /// The referee's instructions on dice, the ruleset, rules and precedents.
-    fn mechanics(&self, has_rules: bool, has_precedents: bool) -> String {
+    fn mechanics(&self, has_rules: bool, has_precedents: bool, review: Review) -> String {
         let mut out = format!("- Mechanics: {}\n", self.ruleset.summary());
         out.push_str(match self.dice {
             DicePolicy::Never => "- Don't use dice: rule every attempt narratively.\n",
@@ -1006,6 +1094,22 @@ impl Resolver {
             out.push_str(
                 "- Precedents: stay consistent with past rulings; search_precedents finds more.\n",
             );
+        }
+        if let Some(w) = &self.wikis {
+            out.push_str(&format!(
+                "- Reference wikis: {}. wiki_search finds pages and wiki_page reads one. Use them to get established canon right (how a power or system works), and cite the page in a ruling's sources.\n",
+                w.listing()
+            ));
+        }
+        match review {
+            Review::Offer => out.push_str(&format!(
+                "- Review: if an attempt matches this, call request_review with the reason instead of resolving: {}\n",
+                self.review.as_deref().unwrap_or("").trim()
+            )),
+            Review::Reviewing(reason) => out.push_str(&format!(
+                "- This ruling was escalated to you for careful review: {reason}. Take the time to research before ruling, and record what you settle in rulings.\n"
+            )),
+            Review::Off => {}
         }
         out.push_str("- When you settle a general question a later ruling should agree with (how a power works, what something costs), add it to rulings.");
         out
@@ -1054,7 +1158,13 @@ impl Resolver {
         lore: &[String],
         precedents: &[String],
         res: &mut Resolution,
-    ) -> Result<(), SimError> {
+        reviewing: Option<&str>,
+    ) -> Result<Option<String>, SimError> {
+        let review = match reviewing {
+            Some(r) => Review::Reviewing(r),
+            None if self.can_review() => Review::Offer,
+            None => Review::Off,
+        };
         let mut actors = String::new();
         for s in pending {
             if let Some(c) = work.get(&s.actor) {
@@ -1072,8 +1182,19 @@ impl Resolver {
                     })
                     .map(|o| o.name.clone())
                     .collect();
+                let rules: Vec<String> = c
+                    .props
+                    .get(crate::choices::RULES)
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(|r| format!("\n    - {r}"))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 actors.push_str(&format!(
-                    "{} [{}]\n  Looks: {}\n  Knows by name: {}\n  Sheet: {}\n  Carrying: {}\n",
+                    "{} [{}]\n  Looks: {}\n  Knows by name: {}\n  Sheet: {}{}\n  Carrying: {}\n",
                     c.name,
                     c.id,
                     description(c),
@@ -1083,6 +1204,11 @@ impl Resolver {
                         known.join(", ")
                     },
                     c.prop_str("sheet").unwrap_or("").trim(),
+                    if rules.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n  Rules for their abilities:{}", rules.concat())
+                    },
                     if carried.is_empty() {
                         "nothing".into()
                     } else {
@@ -1117,7 +1243,8 @@ impl Resolver {
              Call the resolve tool exactly once, when you are ready.",
             self.rules.trim(),
             self.tone.trim(),
-            mechanics = self.mechanics(!self.rule_chunks.is_empty(), !precedents.is_empty()),
+            mechanics =
+                self.mechanics(!self.rule_chunks.is_empty(), !precedents.is_empty(), review),
             improvise = match self.improvise {
                 Improvise::Strict =>
                     "Nothing new may be brought into the world: only what is listed exists. An attempt on something unlisted fails because it isn't there.",
@@ -1170,11 +1297,30 @@ impl Resolver {
         if !precedents.is_empty() {
             req = req.tool(search_tool("search_precedents", "past rulings"));
         }
+        if self.wikis.is_some() {
+            for t in wiki_tools() {
+                req = req.tool(t);
+            }
+        }
+        if matches!(review, Review::Offer) {
+            req = req.tool(review_tool());
+        }
+        let ctx = match review {
+            Review::Reviewing(_) => CallContext {
+                role: "review".into(),
+                ..self.ctx.clone()
+            },
+            _ => self.ctx.clone(),
+        };
+        let max_steps = match review {
+            Review::Reviewing(_) => MAX_STEPS * 2,
+            _ => MAX_STEPS,
+        };
 
         const ATTEMPTS: usize = 3;
         let mut bad = 0;
-        for step in 0..MAX_STEPS {
-            let out = self.gateway.complete(&self.ctx, &req).await?;
+        for step in 0..max_steps {
+            let out = self.gateway.complete(&ctx, &req).await?;
             let call = Some(LlmCallId(out.id));
             let uses: Vec<(String, String, Value)> = out
                 .response
@@ -1197,6 +1343,26 @@ impl Resolver {
                     "resolve" => {
                         resolve_id = Some(id.clone());
                         continue;
+                    }
+                    "request_review" if matches!(review, Review::Offer) => {
+                        let reason = arg("reason");
+                        res.reviewed = Some((
+                            if reason.trim().is_empty() {
+                                "the referee asked for review".into()
+                            } else {
+                                reason.trim().to_owned()
+                            },
+                            call,
+                        ));
+                        return Ok(res.reviewed.as_ref().map(|(r, _)| r.clone()));
+                    }
+                    "wiki_search" | "wiki_page" if self.wikis.is_some() => {
+                        let w = self.wikis.as_ref().expect("checked");
+                        if name == "wiki_search" {
+                            w.search(&arg("wiki"), &arg("query")).await
+                        } else {
+                            w.page(&arg("wiki"), &arg("title")).await
+                        }
                     }
                     "roll" if self.dice != DicePolicy::Never => {
                         match crate::dice::roll(&arg("expr")) {
@@ -1264,7 +1430,7 @@ impl Resolver {
                                     ));
                                 }
                             }
-                            return Ok(());
+                            return Ok(None);
                         }
                         Err(e) => e,
                     },
@@ -1288,7 +1454,7 @@ impl Resolver {
             }
             req.messages
                 .push(Message::assistant(out.response.content.clone()));
-            if step + 2 == MAX_STEPS {
+            if step + 2 == max_steps {
                 results.push(ContentBlock::text(
                     "That's enough research: call resolve now.",
                 ));
@@ -1305,7 +1471,7 @@ impl Resolver {
             res.durations
                 .insert(s.actor.clone(), WorldDuration::secs(10));
         }
-        Ok(())
+        Ok(None)
     }
 
     fn apply_ruling(
@@ -2005,6 +2171,139 @@ Burning tin sharpens the senses.
         assert!((3..=13).contains(&res.rolls[0].0.total));
         assert_eq!(res.rulings.len(), 1);
         assert!(res.rulings[0].0.contains("latch"));
+        assert_eq!(res.effects.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn magic_goes_to_review_and_the_reviewer_reads_the_wiki() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use tn_llm::mock::MockBackend;
+        use tn_llm::{Gateway, LlmBackend, LlmConfig, MemorySink};
+
+        struct Canned(Mutex<Vec<String>>);
+        #[async_trait::async_trait]
+        impl crate::wiki::Fetch for Canned {
+            fn url(&self, api: &str, params: &[(&str, &str)]) -> Result<String, String> {
+                let q: Vec<String> = params.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                Ok(format!("{api}?{}", q.join("&")))
+            }
+            async fn get(&self, url: &str) -> Result<String, String> {
+                self.0.lock().unwrap().push(url.to_owned());
+                Ok(if url.contains("list=search") {
+                    json!({"query": {"search": [{"title": "Iron", "snippet": "<span>Iron</span> lets an Allomancer pull"}]}})
+                } else {
+                    json!({"parse": {"wikitext": {"*": "'''Iron''' lets a [[Lurcher]] pull on metals within about ten paces.{{cite}}"}}})
+                }
+                .to_string())
+            }
+        }
+
+        let requests = Arc::new(Mutex::new(Vec::<(Vec<String>, String)>::new()));
+        let seen = requests.clone();
+        let mock = Arc::new(MockBackend::with_handler("mock", move |req| {
+            let tools: Vec<String> = req.tools.iter().map(|t| t.name.clone()).collect();
+            let text = format!("{:?}{:?}", req.system, req.messages);
+            seen.lock().unwrap().push((tools.clone(), text));
+            if tools.iter().any(|t| t == "request_review") {
+                return Ok(MockBackend::tool_call(
+                    "request_review",
+                    json!({"reason": "Mara uses Allomancy"}),
+                ));
+            }
+            if req.messages.len() == 1 {
+                let mut r = MockBackend::tool_call(
+                    "wiki_search",
+                    json!({"wiki": "coppermind", "query": "iron pulling"}),
+                );
+                r.content.push(ContentBlock::ToolUse {
+                    id: "page1".into(),
+                    name: "wiki_page".into(),
+                    input: json!({"wiki": "coppermind", "title": "Iron"}),
+                });
+                return Ok(r);
+            }
+            Ok(MockBackend::tool_call(
+                "resolve",
+                json!({"outcomes": [{"actor": "mara", "result": "success", "actor_text": "The latch jerks toward you.",
+                    "public_text": "Mara Venn stares at the latch; it jerks.", "duration_seconds": 5}],
+                       "rulings": [{"question": "How far can iron pull?", "answer": "About ten paces.", "sources": ["Coppermind: Iron"]}]}),
+            ))
+        }));
+        let cfg: LlmConfig = toml::from_str(
+            "[backends.mock]\ntype = \"openai_compatible\"\nbase_url = \"http://unused/v1\"\n\
+             [models.m]\nbackend = \"mock\"\nmodel = \"mock\"\nprice_per_mtok = { input = 0.0, output = 0.0 }\n\
+             [roles]\nresolver = \"m\"\nreview = \"m\"\n[budget]\ndaily_usd = 1.0\nmonthly_usd = 1.0\n",
+        )
+        .unwrap();
+        let mut backends: HashMap<String, Arc<dyn LlmBackend>> = HashMap::new();
+        backends.insert("mock".into(), mock);
+        let gw = Arc::new(
+            Gateway::with_backends(&cfg, backends, Arc::new(MemorySink::default()))
+                .await
+                .unwrap(),
+        );
+        let wf = tn_world::WorldFile::parse(&format!(
+            "{}\n[[world.wiki]]\nid = \"coppermind\"\nname = \"Coppermind\"\napi = \"https://coppermind.example/w/api.php\"\n",
+            include_str!("../../../worlds/amulet.toml").replace(
+                "[world]\n",
+                "[world]\ndice = \"never\"\nreview = \"any use of metal magic\"\n",
+            )
+        ))
+        .unwrap();
+        let fetched = Arc::new(Canned(Mutex::new(vec![])));
+        let wikis = crate::wiki::Wikis::new(wf.world.wikis.clone(), fetched.clone());
+        let r = Resolver::new(gw, String::new(), String::new(), CallContext::default())
+            .with_mechanics(&wf)
+            .with_wikis(Arc::new(wikis));
+        let res = r
+            .resolve(
+                &world(),
+                &"square".into(),
+                WorldTime(0),
+                &[Submitted {
+                    actor: "mara".into(),
+                    intent: Intent::Act {
+                        description: "burn iron and pull the latch".into(),
+                    },
+                }],
+                &[],
+                &[],
+                &[],
+            )
+            .await
+            .unwrap();
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(
+            reqs[0].1.contains("any use of metal magic"),
+            "{}",
+            reqs[0].1
+        );
+        // The reviewer starts fresh, without the option to escalate again.
+        assert_eq!(reqs[1].0, ["resolve", "wiki_search", "wiki_page"]);
+        assert!(
+            reqs[1]
+                .1
+                .contains("escalated to you for careful review: Mara uses Allomancy"),
+            "{}",
+            reqs[1].1
+        );
+        assert!(
+            reqs[2].1.contains("Iron lets an Allomancer pull"),
+            "{}",
+            reqs[2].1
+        );
+        assert!(
+            reqs[2]
+                .1
+                .contains("Iron lets a Lurcher pull on metals within about ten paces."),
+            "{}",
+            reqs[2].1
+        );
+        assert_eq!(fetched.0.lock().unwrap().len(), 2);
+        assert_eq!(res.reviewed.as_ref().unwrap().0, "Mara uses Allomancy");
+        assert_eq!(res.rulings[0].2, ["Coppermind: Iron"]);
         assert_eq!(res.effects.len(), 1);
     }
 }

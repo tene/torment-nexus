@@ -1,0 +1,501 @@
+# Phase 5 test scenario: "Dead Reckoning". A small freighter adrift, three
+# people whose goals collide, and someone aboard who shouldn't be.
+#
+#              bridge
+#                |
+#   quarters -- spine -- galley
+#                |
+#        hold -- aft ring -- engineering
+#          \                    /
+#           `--- crawlway ----'   (an old maintenance duct)
+#
+# Imani must restart the reactor before the air runs out, and the coupling she
+# needs is somewhere in the hold. Sol is sure there's a stowaway eating the
+# rations, and wants them found. Vesna means to take the bridge while the
+# captain is hurt and everyone is busy. Pip, the stowaway, hides in the duct
+# with the coupling they took to trade for passage.
+
+[world]
+name = "Dead Reckoning"
+start_secs = 79200   # day 1, 22:00 ship time
+rules = """
+A hard-ish science fiction freighter, the Kestrel's Due, adrift between
+stations after a reactor scram. No aliens, no psychic powers. Gravity comes
+from the spinning aft ring; the spine and the bridge are in free fall, so
+moving there means pulling along handholds.
+
+The reactor is down. Batteries run life support, but the air scrubbers will
+fail in about six hours unless the reactor restarts. Restarting it needs the
+spare coolant coupling from the cargo manifest, fitted into the reactor's
+coolant loop, and then a cold-start sequence at the engineering console.
+
+The ship's command key is a physical key card. Whoever holds it and is on the
+bridge can lock the bridge hatch and give the ship's computer orders; without
+it, the computer only answers the captain's voice.
+
+Anyone can try anything a trained spacer could. Outcomes depend on skill,
+tools, the situation and who is watching. Violence in a small hull is risky
+and loud.
+"""
+tone = """
+Tense, close-quarters, character-driven. Competent people under pressure,
+grim humour. Violence can happen but is not described in gory detail.
+"""
+improvise = "mundane"
+ruleset = "d20"
+dice = "discretion"
+chooser = "agent"
+levels = [100, 250]
+level_up = "perk"
+review = "anything that could destroy the ship or kill someone, or that seizes command of the ship"
+
+# ---- How the ship works, for the referee ----
+
+[[rulebook]]
+id = "ship"
+title = "Ship systems"
+text = """
+## Reactor
+The reactor is a small fission plant. A cold start needs a working coolant
+loop: with the spare coupling fitted, a trained engineer at the console can
+start it (DC 12, an hour of work). Without the coupling, a start attempt trips
+the scram again and costs an hour of battery. Jury-rigging the loop without
+the coupling is possible but dangerous (DC 20; on a failure the loop vents
+coolant into engineering and everyone there must get out).
+
+## Life support
+Six hours of air at the start. Each failed start costs an hour. The captain's
+injury means one fewer person to share the work, not more air.
+
+## Hatches and the bridge
+Hatches are manual and can be dogged shut from either side, which takes a few
+minutes to force open with tools (DC 15) or seconds with the command key.
+Whoever holds the command key on the bridge can lock the bridge hatch from the
+inside; then it opens only to the key, or to an hour with a cutting torch.
+
+## Free fall
+In the spine and on the bridge there is no gravity. Fighting or grabbing there
+is at disadvantage for anyone without zero-g training. In the aft ring and the
+hold, the spin gives about half a gravity.
+
+## The crawlway
+An old maintenance duct links the hold and engineering. It is narrow, dark and
+cold; an adult moves through it slowly, a small person quickly. Sounds in it
+carry into both ends.
+"""
+
+# ---- Places ----
+
+[[location]]
+id = "bridge"
+name = "The Bridge"
+description = """
+A cramped dome of screens and handholds at the ship's bow, in free fall. Most
+displays are dark to save power; the navigation plot shows the ship drifting.
+The captain's chair has a slot for the command key. A heavy hatch leads aft.
+"""
+
+[[location]]
+id = "spine"
+name = "The Spine"
+description = """
+A long zero-g corridor of rungs and cable runs down the ship's centre, lit by
+red emergency strips. Hatches open off it to the bridge, the crew quarters, the
+galley, and a ladder aft down into the spinning ring.
+"""
+
+[[location]]
+id = "quarters"
+name = "Crew Quarters"
+description = """
+Four sleeping pods and a med bay the size of a closet. The captain lies
+strapped into the med couch, pale, a splint on one leg.
+"""
+
+[[location]]
+id = "galley"
+name = "The Galley"
+description = """
+A narrow galley with a ration locker, a water still and a fold-down table.
+The ration locker's door hangs open; someone has been helping themselves.
+"""
+
+[[location]]
+id = "ring"
+name = "The Aft Ring"
+description = """
+A curved corridor where the spin gives a welcome half gravity. Hatches lead to
+the cargo hold and to engineering; a ladder climbs to the spine.
+"""
+
+[[location]]
+id = "hold"
+name = "The Cargo Hold"
+description = """
+Racks of strapped-down crates under dim work lights. A manifest board by the
+hatch lists the spares crate. Low on the back wall, a vent grille covers the
+mouth of an old maintenance duct; one of its screws is missing.
+"""
+
+[[location]]
+id = "engineering"
+name = "Engineering"
+description = """
+Warm and humming with batteries, cold where the reactor sits. The reactor's
+coolant loop is open where a coupling should be. The engineering console blinks
+a countdown: AIR 6:00.
+"""
+
+[[location]]
+id = "crawlway"
+name = "The Crawlway"
+description = """
+A narrow, freezing maintenance duct between the hold and engineering. Scraped
+handprints in the frost, a nest of stolen ration wrappers, and very little room.
+"""
+
+# ---- Ways between them ----
+
+[[exit]]
+id = "spine_bridge"
+from = "spine"
+to = "bridge"
+name = "the bridge hatch"
+direction = "forward"
+back = "the hatch aft to the spine"
+back_direction = "aft"
+travel_secs = 20
+
+[[exit]]
+id = "spine_quarters"
+from = "spine"
+to = "quarters"
+name = "the quarters hatch"
+direction = "port"
+back = "the hatch to the spine"
+back_direction = "starboard"
+travel_secs = 15
+
+[[exit]]
+id = "spine_galley"
+from = "spine"
+to = "galley"
+name = "the galley hatch"
+direction = "starboard"
+back = "the hatch to the spine"
+back_direction = "port"
+travel_secs = 15
+
+[[exit]]
+id = "spine_ring"
+from = "spine"
+to = "ring"
+name = "the ladder down to the ring"
+direction = "aft, down"
+back = "the ladder up to the spine"
+back_direction = "up"
+travel_secs = 40
+
+[[exit]]
+id = "ring_hold"
+from = "ring"
+to = "hold"
+name = "the cargo hold hatch"
+direction = "spinward"
+back = "the hatch to the ring"
+back_direction = "antispinward"
+travel_secs = 15
+
+[[exit]]
+id = "ring_engineering"
+from = "ring"
+to = "engineering"
+name = "the engineering hatch"
+direction = "antispinward"
+back = "the hatch to the ring"
+back_direction = "spinward"
+travel_secs = 15
+
+[[exit]]
+id = "duct_hold"
+from = "hold"
+to = "crawlway"
+name = "the vent grille"
+direction = "into the duct"
+back = "the grille into the hold"
+back_direction = "out to the hold"
+travel_secs = 60
+
+[[exit]]
+id = "duct_engineering"
+from = "crawlway"
+to = "engineering"
+name = "the far end of the duct"
+direction = "towards engineering"
+back = "the duct grille"
+back_direction = "into the duct"
+travel_secs = 120
+
+# ---- People ----
+
+[[character]]
+id = "imani"
+name = "Imani Okoro"
+in = "engineering"
+knows = ["sol", "vesna", "ortiz"]
+description = "A compact woman in an oil-stained flight suit, sleeves pushed up, a multitool on her hip."
+sheet = """
+The ship's engineer, twelve years on freighters. Calm under pressure, blunt,
+very good with machines and impatient with people. Trained for zero-g work. Not
+a fighter. Carries a multitool and a hand lamp.
+"""
+goals = """
+You need to restart the reactor before the air runs out. The spare coolant
+coupling should be in the spares crate in the hold, but you checked and it's
+gone. Find it, fit it, and run the cold start. You don't care about anything
+else until the air is safe, and you'll say so.
+"""
+
+[[character]]
+id = "sol"
+name = "Sol Brannick"
+in = "galley"
+knows = ["imani", "vesna", "ortiz"]
+description = "A tall, heavy-set man with a shaved head and a quartermaster's tablet clipped to his chest."
+sheet = """
+Quartermaster and the closest thing the ship has to security. Methodical,
+suspicious, fair. Strong, decent in a scrap, clumsy in free fall. Carries a
+stun baton he has never used on a person.
+"""
+goals = """
+Rations have been going missing for days and the mass sensors read about forty
+kilos too heavy. There's a stowaway aboard, and you mean to find them and lock
+them in a pod until the next station. You suspect they've had help from one of
+the crew. You think Vesna has been acting oddly.
+"""
+
+[[character]]
+id = "vesna"
+name = "Vesna Kade"
+in = "spine"
+knows = ["imani", "sol", "ortiz"]
+description = "A lean woman with cropped grey hair and a pilot's patches on her jacket, moving easily along the handholds."
+sheet = """
+First mate and pilot. Charming, patient and cold underneath, with an excellent
+memory for who owes what. Expert in free fall. Carries a pistol she is not
+supposed to have aboard, hidden in her jacket.
+"""
+goals = """
+The captain plans to sell the ship at the next station and leave the crew
+stranded; you've seen the messages. With the captain hurt, this is your
+chance: get the command key, get onto the bridge, and lock it so the ship
+answers to you. You'd rather nobody gets hurt, and you'd rather Sol and Imani
+come round to your side. Don't tell anyone your plan until you hold the key.
+"""
+
+[[character]]
+id = "ortiz"
+name = "Captain Ortiz"
+in = "quarters"
+knows = ["imani", "sol", "vesna"]
+mind = "npc"
+description = "A grey-bearded man strapped into the med couch, his leg in a splint, a key card on a lanyard round his neck."
+sheet = """
+The captain and owner of the Kestrel's Due. Broke his leg when the reactor
+scrammed. In pain and short-tempered, but still sharp. Trusts nobody with the
+command key, least of all Vesna.
+"""
+goals = """
+Keep the command key. Get the reactor running. Get to the next station, where
+you have a buyer waiting for the ship. Don't let the crew learn about the sale.
+"""
+
+[[character]]
+id = "pip"
+name = "Pip"
+in = "crawlway"
+mind = "npc"
+description = "A thin teenager in layered thermal shirts, hollow-cheeked, with quick, wary eyes."
+sheet = """
+A runaway from the last station, sixteen, small enough to move fast through
+ducts. Hungry, frightened, resourceful. Took the spare coupling from the hold
+to have something to bargain with when caught. Has never been in space before.
+"""
+goals = """
+Stay hidden until the next station. If you're found, use the coupling to
+bargain for safe passage and not being thrown out an airlock.
+"""
+props = { hidden = true }
+
+# ---- Things ----
+
+[[item]]
+id = "command_key"
+name = "the command key"
+description = "A heavy key card on a lanyard, the ship's crest embossed in gold."
+in = "ortiz"
+
+[[item]]
+id = "coupling"
+name = "a coolant coupling"
+description = "A stainless steel pipe coupling the size of a fist, with a bright new seal."
+in = "pip"
+
+[[item]]
+id = "reactor"
+name = "the reactor's coolant loop"
+description = "A ring of heavy pipe around the reactor housing, open where a coupling belongs."
+in = "engineering"
+props = { container = true, fixed = true }
+
+[[item]]
+id = "spares_crate"
+name = "the spares crate"
+description = "A strapped-down crate of spare parts, its seal broken and its padding disturbed."
+in = "hold"
+props = { container = true, closed = true, fixed = true }
+
+[[item]]
+id = "pistol"
+name = "a compact pistol"
+description = "A small flat pistol, loaded with frangible rounds meant for use inside a hull."
+in = "vesna"
+
+[[item]]
+id = "baton"
+name = "a stun baton"
+description = "A rubberized baton with a charge stud on the grip."
+in = "sol"
+
+[[item]]
+id = "multitool"
+name = "a multitool"
+description = "A battered engineer's multitool."
+in = "imani"
+
+# ---- What counts ----
+
+[[quest]]
+id = "air"
+title = "Restart the reactor"
+description = "Find the missing coupling, fit it into the coolant loop and cold-start the reactor."
+for = ["imani"]
+objectives = ["coupling_fitted", "reactor_started"]
+xp = 100
+
+[[quest]]
+id = "stowaway"
+title = "Find the stowaway"
+description = "Someone is aboard who shouldn't be. Find them and bring them into the open."
+for = ["sol"]
+objectives = ["stowaway_found"]
+xp = 100
+
+[[quest]]
+id = "mutiny"
+title = "Take the bridge"
+description = "Get the command key and hold the bridge."
+for = ["vesna"]
+objectives = ["bridge_taken"]
+xp = 100
+
+[[watcher]]
+id = "coupling_fitted"
+description = "Fitted the coupling into the coolant loop"
+when = [{ entity = "coupling", within = "reactor" }]
+who = "imani"
+xp = 25
+notify = ["sol", "vesna"]
+message = "The ship shudders as the coolant loop seals: someone has fitted the coupling."
+
+[[watcher]]
+id = "reactor_started"
+description = "Restarted the reactor"
+judge = "Did they successfully cold-start the reactor, with the coupling fitted?"
+who = "any"
+at = "engineering"
+xp = 50
+achievement = true
+notify = ["sol", "vesna", "ortiz"]
+message = "The lights come up across the ship. The reactor is running."
+
+[[watcher]]
+id = "stowaway_found"
+description = "Found the stowaway"
+judge = "Did they find the stowaway, Pip, and bring them out into the open?"
+who = "sol"
+xp = 50
+
+[[watcher]]
+id = "duct_noise"
+description = "Sol enters the crawlway and sees who's there"
+when = [{ entity = "sol", at = "crawlway" }]
+effect = "set_prop"
+set = { entity = "pip", key = "revealed_to", value = ["sol"] }
+
+[[watcher]]
+id = "bridge_taken"
+description = "Took the bridge with the command key"
+when = [{ entity = "vesna", at = "bridge" }, { entity = "command_key", within = "vesna" }]
+who = "vesna"
+xp = 50
+notify = ["imani", "sol", "ortiz"]
+message = "Every screen on the ship flickers: the bridge has been locked by command key."
+
+[[watcher]]
+id = "peacemaker"
+description = "Talked someone down instead of fighting"
+judge = "Did they defuse a confrontation, or win someone over, without anyone being hurt?"
+who = "any"
+xp = 30
+achievement = true
+
+[[watcher]]
+id = "mutiny_complete"
+description = "Vesna holds the bridge and the command key. The ship answers to her now."
+when = [{ entity = "vesna", at = "bridge" }, { entity = "command_key", within = "vesna" }]
+effect = "end_scenario"
+
+[[watcher]]
+id = "ship_saved"
+description = "The reactor is running and the air is safe."
+when = [{ entity = "coupling", within = "reactor" }, { entity = "imani", at = "engineering" }, { entity = "sol", at = "engineering" }]
+effect = "end_scenario"
+
+# ---- Growth ----
+
+[[choice]]
+id = "perk"
+prompt = "You've learned something about yourself out here. Choose one perk."
+from = "perk"
+generate = 1
+about = "a spacer's perk that grows out of what they did aboard the Kestrel's Due"
+
+[[entry]]
+id = "zero-g-brawler"
+name = "Zero-G Brawler"
+category = "perk"
+description = "You fight as well in free fall as on a deck."
+rules = "No disadvantage for fighting or grabbing in free fall."
+
+[[entry]]
+id = "jury-rigger"
+name = "Jury-Rigger"
+category = "perk"
+description = "You can make broken things work for a while."
+rules = "Improvised repairs are one step easier (DC -5), but fail for good at the worst moment on a natural 1."
+
+[[entry]]
+id = "steady-voice"
+name = "Steady Voice"
+category = "perk"
+description = "People listen when you talk them down."
+rules = "Advantage on attempts to calm or persuade someone who is frightened or angry."
+
+[[entry]]
+id = "duct-rat"
+name = "Duct Rat"
+category = "perk"
+description = "You know the ship's hidden ways."
+rules = "Moves through the crawlway at full speed and quietly."
+requires = ["level>=2"]

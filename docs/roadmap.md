@@ -130,7 +130,8 @@ prefetching places near idle characters with spare budget.
 
 - Done: built-in rulesets (narrative, d20, PbtA), dice as a resolver tool
   with a per-world policy, rulebook documents with search, and a precedent
-  log. Still to do from this group: wiki tools and the review step.
+  log. Also done: wiki tools (allowlisted MediaWiki sites, cached) and the
+  review step (the world says which rulings; the `review` model re-rules).
 - Ruleset plugins (§8.2), dice as a resolver tool with a per-world policy.
 - Rules documents with retrieval, wiki tools with an allowlist and cache,
   precedent log (§8.3).
@@ -146,8 +147,15 @@ prefetching places near idle characters with spare budget.
   confirm). Not yet: referee review of picks, expiry to a default.
 - Development choices: pending choices, the `choose` tool, validation and
   approval, generated options (§11.2).
+- Done: catalogs (`[[entry]]` in the world file or catalog files), choices
+  offering catalog categories, grants (sheet, rules for the referee, quests,
+  items), point-buy character creation in ordered sections sharing one pool,
+  made by the character's mind as author or by a human, and insertion placed
+  by the worldbuilder. Not yet: saving generated options to a catalog.
 - Catalogs and point-buy character creation with an insertion step (§11.3).
 - Human-as-chooser for development choices in the UI (§11.2).
+- Done: worlds/spaceship.toml, "Dead Reckoning", with a scripted end-to-end
+  test.
 - Second test scenario: a contained spaceship with three characters whose goals
   conflict: repair the ship, find a stowaway, take over the bridge.
 

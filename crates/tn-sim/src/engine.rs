@@ -63,6 +63,9 @@ pub enum StopReason {
     NoActors,
     /// Asked to stop between beats (paused from the UI).
     Stopped,
+    /// Nobody can act until a human makes a waiting choice, such as a section
+    /// of character creation.
+    AwaitingChoices,
 }
 
 /// An engine for `branch` with LLM minds and resolver, every call capped by
@@ -112,7 +115,14 @@ pub async fn launch(
     )
     .with_improvise(wf.world.improvise)
     .with_mechanics(&wf)
-    .with_cache(Arc::new(store.clone()));
+    .with_cache(Arc::new(store.clone()))
+    .with_wikis(Arc::new(
+        crate::wiki::Wikis::new(
+            wf.world.wikis.clone(),
+            Arc::new(crate::wiki::Http::default()),
+        )
+        .with_cache(store.clone()),
+    ));
     let builder = crate::worldbuild::Worldbuilder::new(
         gateway.clone(),
         wf.world.rules.clone(),
@@ -367,6 +377,9 @@ impl Engine {
     async fn first_look(&self) -> Result<(), SimError> {
         let (_, state) = self.store.head_state(self.branch).await?;
         for who in self.minds.keys() {
+            if state.get(who).is_some_and(crate::creation::building) {
+                continue;
+            }
             let p = self
                 .store
                 .perspective(self.branch, who.clone(), None)
@@ -620,6 +633,283 @@ impl Engine {
         Ok(())
     }
 
+    /// Move character creation along (design §11.3): offer each build's next
+    /// section, have the author's mind make it when it is theirs, and insert
+    /// characters whose builds are done. Characters being built don't act.
+    /// Returns whether any build is waiting on a human.
+    async fn build_characters(&mut self) -> Result<bool, SimError> {
+        use crate::creation::{self, Next};
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let builds: Vec<EntityId> = state
+            .entities
+            .values()
+            .filter(|e| e.kind == EntityKind::Character && creation::building(e))
+            .map(|e| e.id.clone())
+            .collect();
+        let mut awaiting = false;
+        for who in builds {
+            self.busy.remove(&who);
+            // Each pass takes one step; a build has a few sections at most.
+            for _ in 0..32 {
+                let (_, state) = self.store.head_state(self.branch).await?;
+                let Some(e) = state.get(&who).cloned() else {
+                    break;
+                };
+                let Some(b) = creation::build_of(&e) else {
+                    break;
+                };
+                match creation::next(&e, &b) {
+                    Next::Offer(def) => {
+                        let mut ops = Vec::new();
+                        match creation::section(&self.world, &e, &def, &b) {
+                            Some(p) if !p.options.is_empty() => {
+                                if let Some((o, _)) = crate::choices::offer_pending(&state, &who, p)
+                                {
+                                    ops = o;
+                                }
+                            }
+                            _ => {}
+                        }
+                        if ops.is_empty() {
+                            // Nothing to pick here: skip the section.
+                            let mut v = e.props[creation::BUILD].clone();
+                            v["next"] = serde_json::json!(b.next + 1);
+                            ops.push(tn_core::StateOp::SetProp {
+                                entity: who.clone(),
+                                key: creation::BUILD.into(),
+                                value: v,
+                            });
+                        }
+                        self.write(
+                            EventDraft::new(
+                                self.now,
+                                EventKind::StateChange(ops),
+                                Visibility::System,
+                            )
+                            .by(who.clone())
+                            .source(Source::Engine),
+                            vec![],
+                        )
+                        .await?;
+                    }
+                    Next::Waiting(id, p) => {
+                        let human = match p.chooser {
+                            tn_world::Chooser::Human => true,
+                            tn_world::Chooser::AgentProposes => p.proposal.is_some(),
+                            tn_world::Chooser::Agent => false,
+                        };
+                        let Some(mind) = self.minds.get(&who).cloned().filter(|_| !human) else {
+                            awaiting = true;
+                            break;
+                        };
+                        let mut feedback = None;
+                        let mut made = None;
+                        for _ in 0..3 {
+                            let pick = match mind
+                                .build(crate::mind::BuildTurn {
+                                    me: &e,
+                                    id: &id,
+                                    choice: &p,
+                                    left: b.left,
+                                    earlier: creation::earlier(&e),
+                                    feedback: feedback.clone(),
+                                })
+                                .await
+                            {
+                                Ok(pick) => pick,
+                                Err(SimError::Mind { message, .. }) => {
+                                    feedback = Some(message);
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            };
+                            let res = match p.chooser {
+                                tn_world::Chooser::AgentProposes => {
+                                    crate::choices::propose(&state, &who, &id, &pick)
+                                }
+                                _ => crate::choices::apply(&state, &who, &id, &pick)
+                                    .map(|(ops, _)| ops),
+                            };
+                            match res {
+                                Ok(ops) => {
+                                    made = Some(ops);
+                                    break;
+                                }
+                                Err(why) => feedback = Some(why),
+                            }
+                        }
+                        let Some(ops) = made else {
+                            tracing::warn!(character = %who, choice = %id, reason = ?feedback, "build pick failed; trying again next beat");
+                            break;
+                        };
+                        self.write(
+                            EventDraft::new(
+                                self.now,
+                                EventKind::StateChange(ops),
+                                Visibility::System,
+                            )
+                            .by(who.clone())
+                            .source(Source::Mind {
+                                actor: who.clone(),
+                                call: None,
+                            }),
+                            vec![],
+                        )
+                        .await?;
+                    }
+                    Next::Insert(start) => {
+                        self.insert(&e, start).await?;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(awaiting)
+    }
+
+    /// Put a built character into the world: at their start, or where the
+    /// worldbuilder places them, or else the first place in the world file.
+    async fn insert(&mut self, e: &tn_core::Entity, start: Option<String>) -> Result<(), SimError> {
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let who = e.id.clone();
+        let is_place = |id: &EntityId| {
+            state
+                .get(id)
+                .is_some_and(|l| l.kind == EntityKind::Location)
+        };
+        let mut placement = start
+            .map(|s| EntityId::from(s.as_str()))
+            .filter(is_place)
+            .map(|location| crate::worldbuild::Placement {
+                location,
+                arrival: String::new(),
+                situation: String::new(),
+            });
+        let mut call = None;
+        if placement.is_none()
+            && let Some(g) = &self.growth
+        {
+            let mut places: Vec<(EntityId, String, String)> = state
+                .entities
+                .values()
+                .filter(|l| l.kind == EntityKind::Location)
+                .map(|l| {
+                    (
+                        l.id.clone(),
+                        l.name.clone(),
+                        l.prop_str("description").unwrap_or("").to_owned(),
+                    )
+                })
+                .collect();
+            places.truncate(60);
+            let (p, c) = g.builder.place(e, &places).await?;
+            placement = p;
+            call = Some(c);
+        }
+        let placement = match placement {
+            Some(p) => p,
+            None => {
+                let Some(location) = self
+                    .world
+                    .locations
+                    .iter()
+                    .map(|l| EntityId::from(l.id.as_str()))
+                    .find(is_place)
+                    .or_else(|| {
+                        state
+                            .entities
+                            .values()
+                            .find(|l| l.kind == EntityKind::Location)
+                            .map(|l| l.id.clone())
+                    })
+                else {
+                    tracing::warn!(character = %who, "nowhere to insert a built character");
+                    return Ok(());
+                };
+                crate::worldbuild::Placement {
+                    location,
+                    arrival: String::new(),
+                    situation: String::new(),
+                }
+            }
+        };
+        let mut ops = vec![
+            tn_core::StateOp::MoveTo {
+                entity: who.clone(),
+                container: placement.location.clone(),
+            },
+            tn_core::StateOp::SetProp {
+                entity: who.clone(),
+                key: crate::creation::BUILD.into(),
+                value: serde_json::Value::Null,
+            },
+        ];
+        if !placement.situation.is_empty() {
+            let sheet = e.prop_str("sheet").unwrap_or("").trim();
+            ops.push(tn_core::StateOp::SetProp {
+                entity: who.clone(),
+                key: "sheet".into(),
+                value: serde_json::json!(
+                    format!("{sheet}\n\nStarting situation: {}", placement.situation)
+                        .trim()
+                        .to_owned()
+                ),
+            });
+        }
+        let source = match call {
+            Some(c) => Source::Worldbuilder { call: Some(c) },
+            None => Source::Engine,
+        };
+        self.write(
+            EventDraft::new(
+                self.now,
+                EventKind::StateChange(ops.clone()),
+                Visibility::System,
+            )
+            .at(placement.location.clone())
+            .by(who.clone())
+            .source(source),
+            vec![],
+        )
+        .await?;
+        let mut after = state.clone();
+        after.apply_all(&ops).map_err(|(_, err)| SimError::Mind {
+            character: who.clone(),
+            message: err.to_string(),
+        })?;
+        let perceptions = crate::perceive::entrance(&after, &who, &placement.arrival);
+        self.wake(&perceptions, &[&who], &after);
+        let summary = if placement.arrival.is_empty() {
+            format!(
+                "{} enters the story at {}",
+                e.name,
+                name_of(&after, &placement.location)
+            )
+        } else {
+            format!("{} enters the story: {}", e.name, placement.arrival)
+        };
+        self.write(
+            EventDraft::new(
+                self.now,
+                EventKind::Outcome {
+                    summary,
+                    public_text: String::new(),
+                    hidden_truth: None,
+                    duration: None,
+                },
+                Visibility::Perceivable,
+            )
+            .at(placement.location)
+            .by(who.clone()),
+            perceptions,
+        )
+        .await?;
+        if self.minds.contains_key(&who) {
+            self.busy.insert(who.clone(), self.now);
+        }
+        Ok(())
+    }
+
     /// Offer choice `def` to `who`, generating options if it asks for them.
     pub async fn offer_choice(&mut self, who: &EntityId, def: &str) -> Result<(), SimError> {
         let Some(def) = self.world.choices.iter().find(|c| c.id == def).cloned() else {
@@ -629,7 +919,7 @@ impl Engine {
         let Some(e) = state.get(who).cloned() else {
             return Ok(());
         };
-        let mut options = def.options.clone();
+        let mut options = crate::choices::eligible(&e, def.all_options(&self.world.catalog));
         if let (Some(n), Some(judge)) = (def.generate, &self.judge) {
             let deeds: Vec<String> = self
                 .store
@@ -657,7 +947,8 @@ impl Engine {
             return Ok(());
         }
         let chooser = crate::choices::chooser_for(&e, &def, self.world.world.chooser);
-        let Some((ops, id)) = crate::choices::offer(&state, who, &def, options, chooser) else {
+        let p = crate::choices::Pending::new(&def, options, chooser).with_quests(&self.world);
+        let Some((ops, id)) = crate::choices::offer_pending(&state, who, p) else {
             return Ok(());
         };
         self.write(
@@ -774,8 +1065,26 @@ impl Engine {
         if self.config.max_beats.is_some_and(|m| self.beats >= m) {
             return Ok(Some(StopReason::MaxBeats));
         }
+        let awaiting = match self.build_characters().await {
+            Ok(a) => a,
+            Err(e) => {
+                if let Some(reason) = budget_reason(&e) {
+                    self.meta(MetaEvent::BudgetPause {
+                        scope: "llm".into(),
+                        reason: reason.clone(),
+                    })
+                    .await?;
+                    return Ok(Some(StopReason::Budget(reason)));
+                }
+                return Err(e);
+            }
+        };
         let Some(t) = self.busy.values().min().copied() else {
-            return Ok(Some(StopReason::NoActors));
+            return Ok(Some(if awaiting {
+                StopReason::AwaitingChoices
+            } else {
+                StopReason::NoActors
+            }));
         };
         if self.config.until.is_some_and(|u| t > u) {
             return Ok(Some(StopReason::Until));
@@ -1628,6 +1937,21 @@ impl Engine {
             }
             self.wake(&effect.perceptions, &acting, &state);
             self.write(d, effect.perceptions).await?;
+        }
+        if let Some((why, call)) = res.reviewed {
+            self.write(
+                EventDraft::new(
+                    self.now,
+                    EventKind::Meta(MetaEvent::Comment {
+                        text: format!("Ruling escalated for review: {why}"),
+                    }),
+                    Visibility::Referee,
+                )
+                .at(loc.clone())
+                .source(Source::Resolver { call }),
+                vec![],
+            )
+            .await?;
         }
         for (question, answer, sources, call) in res.rulings {
             self.write(
