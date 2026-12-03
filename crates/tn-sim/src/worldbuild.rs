@@ -459,32 +459,27 @@ impl Worldbuilder {
             return Ok(Err(format!("no usable plan: {problem}")));
         };
 
-        let mut req = CompletionRequest::new()
-            .system_cached(self.system())
-            .user(format!("{bundle}Plan the new place. Call plan_place once."))
-            .tool(plan_tool())
-            .tool(detail_tool())
-            .max_tokens(4000);
-        req.messages
-            .push(Message::assistant(plan_reply.content.clone()));
-        let plan_id = plan_reply
+        // The detail pass is a fresh conversation that is handed the plan, not a
+        // continuation of the plan pass: replaying the plan reply would send its
+        // thinking blocks back with a different tool list (or after retries the
+        // plan pass never saw), which the Anthropic API rejects.
+        let plan_json = plan_reply
             .tool_uses()
-            .next()
-            .map(|(id, _, _)| id.to_owned());
+            .find(|(_, n, _)| *n == "plan_place")
+            .map(|(_, _, input)| input.to_string())
+            .unwrap_or_else(|| plan_reply.text());
         let ask = format!(
-            "Now describe {}: what's there, what's in it, who is there if anyone. Its ways out are: {}. \
+            "{bundle}The new place has been planned:\n{plan_json}\n\n\
+             Now describe {}: what's there, what's in it, who is there if anyone. Its ways out are: {}. \
              Call describe_place once.",
             plan.name,
             ways_out(state, exit, &plan).join("; ")
         );
-        req.messages.push(match plan_id {
-            Some(id) => Message::tool_results(vec![ContentBlock::ToolResult {
-                tool_use_id: id,
-                content: ask,
-                is_error: false,
-            }]),
-            None => Message::user(ask),
-        });
+        let mut req = CompletionRequest::new()
+            .system_cached(self.system())
+            .user(ask)
+            .tool(detail_tool())
+            .max_tokens(4000);
         for _ in 0..3 {
             let out = self.gateway.complete(&ctx, &req).await?;
             calls.push(LlmCallId(out.id));

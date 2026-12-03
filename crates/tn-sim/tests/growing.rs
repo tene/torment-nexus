@@ -169,7 +169,11 @@ async fn walking_into_the_unknown_builds_a_place() {
                        "new_stubs": [{"name": "a sheep path", "direction": "north", "hint": "up onto the moor"}]}),
             ));
         }
-        if tools.contains(&"describe_place") {
+        if tools == ["describe_place"] {
+            // A fresh conversation that is handed the plan: replaying the plan
+            // reply (and its thinking) under a new tool list is rejected by the API.
+            assert_eq!(req.messages.len(), 1, "{:?}", req.messages);
+            assert!(format!("{:?}", req.messages).contains("Hill Farm"));
             return Ok(MockBackend::tool_call(
                 "describe_place",
                 json!({"description": "A stone farmhouse with a muddy yard.",
