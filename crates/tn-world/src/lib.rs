@@ -1432,6 +1432,25 @@ Pushes on nearby metal.
     }
 
     #[test]
+    fn spaceship_world_parses_and_validates() {
+        let wf = WorldFile::parse(include_str!("../../../worlds/spaceship.toml")).unwrap();
+        let mut state = WorldState::new();
+        state.apply_all(&wf.to_ops()).unwrap();
+        let pip = state.get(&"pip".into()).unwrap();
+        assert_eq!(pip.props["hidden"], json!(true));
+        assert_eq!(
+            state.location_of(&"coupling".into()),
+            Some(&EntityId::from("crawlway"))
+        );
+        for (who, quest) in [("imani", "air"), ("sol", "stowaway"), ("vesna", "mutiny")] {
+            let c = state.get(&who.into()).unwrap();
+            assert!(c.props["quests"].get(quest).is_some(), "{who}");
+        }
+        assert_eq!(wf.world.ruleset, Ruleset::D20);
+        assert_eq!(wf.choices[0].all_options(&wf.catalog).len(), 4);
+    }
+
+    #[test]
     fn rejects_dangling_references() {
         let bad = r#"
             [world]

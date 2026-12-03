@@ -154,6 +154,8 @@ prefetching places near idle characters with spare budget.
   by the worldbuilder. Not yet: saving generated options to a catalog.
 - Catalogs and point-buy character creation with an insertion step (§11.3).
 - Human-as-chooser for development choices in the UI (§11.2).
+- Done: worlds/spaceship.toml, "Dead Reckoning", with a scripted end-to-end
+  test.
 - Second test scenario: a contained spaceship with three characters whose goals
   conflict: repair the ship, find a stowaway, take over the bridge.
 
