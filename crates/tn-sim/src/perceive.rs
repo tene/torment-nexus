@@ -4,12 +4,16 @@
 //! - A whisper reaches its target; others present only see that it happened.
 //! - A shout is also heard, muffled, in neighbouring locations.
 //! - The actor always gets their own second-person account.
+//! - Nobody sees someone hidden or invisible from them (see [`crate::visibility`]):
+//!   an unseen speaker is an unseen voice, an invisible walker is footsteps, and
+//!   an unseen actor's deeds reach only those the referee names.
 
 use std::collections::BTreeMap;
 
 use tn_core::{EntityId, ExitTarget, Fidelity, PerceptionDraft, Sense, Volume, WorldState};
 
 use crate::describe::{characters_at, exits_at, look_around, name_of};
+use crate::visibility::{is_invisible, sees};
 
 fn draft(observer: &EntityId, channel: Sense, fidelity: Fidelity, text: String) -> PerceptionDraft {
     PerceptionDraft {
@@ -73,6 +77,23 @@ pub fn speech(
     ));
     for b in bystanders(state, speaker) {
         let is_target = to == Some(&b);
+        if !sees(state, &b, speaker) {
+            let addressee = if is_target {
+                " to you".to_owned()
+            } else {
+                target.as_deref().map(to_you).unwrap_or_default()
+            };
+            if volume == Volume::Whisper && !is_target {
+                continue;
+            }
+            out.push(draft(
+                &b,
+                Sense::Sound,
+                Fidelity::Full,
+                format!("An unseen voice {verb}s{addressee}: \"{text}\""),
+            ));
+            continue;
+        }
         let p = match volume {
             Volume::Whisper if !is_target => draft(
                 &b,
@@ -127,6 +148,20 @@ pub fn outcome(
     public_text: &str,
     overrides: &BTreeMap<EntityId, String>,
 ) -> Vec<PerceptionDraft> {
+    outcome_across(state, state, actor, actor_text, public_text, overrides)
+}
+
+/// [`outcome`] for an action that may change who can see the actor: onlookers
+/// who could see them before or after it see the public text. Those who can't
+/// see them perceive only what the resolver gave them by name.
+pub fn outcome_across(
+    state: &WorldState,
+    after: &WorldState,
+    actor: &EntityId,
+    actor_text: &str,
+    public_text: &str,
+    overrides: &BTreeMap<EntityId, String>,
+) -> Vec<PerceptionDraft> {
     let mut out = Vec::new();
     if !actor_text.trim().is_empty() {
         out.push(draft(
@@ -137,11 +172,13 @@ pub fn outcome(
         ));
     }
     for b in bystanders(state, actor) {
-        let text = overrides
-            .get(&b)
-            .map(String::as_str)
-            .unwrap_or(public_text)
-            .trim();
+        let seen = sees(state, &b, actor) || sees(after, &b, actor);
+        let text = match overrides.get(&b) {
+            Some(t) => t.as_str(),
+            None if seen => public_text,
+            None => "",
+        }
+        .trim();
         if !text.is_empty() {
             out.push(draft(&b, Sense::Sight, Fidelity::Full, text.to_owned()));
         }
@@ -154,13 +191,23 @@ pub fn outcome(
 pub fn departure(before: &WorldState, mover: &EntityId, exit_name: &str) -> Vec<PerceptionDraft> {
     let who = name_of(before, mover);
     let mut out = Vec::new();
+    let invisible = before.get(mover).is_some_and(|m| is_invisible(before, m));
     for b in bystanders(before, mover) {
-        out.push(draft(
-            &b,
-            Sense::Sight,
-            Fidelity::Full,
-            format!("{who} leaves by {exit_name}."),
-        ));
+        if sees(before, &b, mover) {
+            out.push(draft(
+                &b,
+                Sense::Sight,
+                Fidelity::Full,
+                format!("{who} leaves by {exit_name}."),
+            ));
+        } else if invisible {
+            out.push(draft(
+                &b,
+                Sense::Sound,
+                Fidelity::Partial,
+                format!("You hear footsteps heading toward {exit_name}."),
+            ));
+        }
     }
     out.push(draft(
         mover,
@@ -178,12 +225,21 @@ pub fn arrival(after: &WorldState, mover: &EntityId, from: &str) -> Vec<Percepti
     let who = name_of(after, mover);
     let mut out = Vec::new();
     for b in bystanders(after, mover) {
-        out.push(draft(
-            &b,
-            Sense::Sight,
-            Fidelity::Full,
-            format!("{who} arrives from {from}."),
-        ));
+        if sees(after, &b, mover) {
+            out.push(draft(
+                &b,
+                Sense::Sight,
+                Fidelity::Full,
+                format!("{who} arrives from {from}."),
+            ));
+        } else {
+            out.push(draft(
+                &b,
+                Sense::Sound,
+                Fidelity::Partial,
+                format!("You hear footsteps arriving from {from}, but see nobody."),
+            ));
+        }
     }
     out.push(draft(
         mover,
