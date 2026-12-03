@@ -33,7 +33,21 @@ paragraph.
 | `dice` | When the referee rolls: `"never"`, `"discretion"` (when an outcome is genuinely uncertain; the default) or `"contested"` (every opposed or uncertain attempt). Rolls are recorded in the log, and the referee must honour them. |
 | `chooser` | Who makes development choices: `"agent"` (the character's own mind; the default), `"human"` (you, on the Progress and choices page), or `"agent_proposes"` (the mind picks and explains, you confirm or change it). A choice or a character's `chooser` prop can override it. |
 | `levels`, `level_up` | XP needed for each level after the first (`[100, 300, 600]`), and a `[[choice]]` id offered on each level gained. Characters' `level` prop follows their `xp`. |
+| `review` | Which rulings deserve a second, more careful look: `"any use of magic; anything that grants lasting power"`. The referee hands matching attempts to the `review` model (set in `torment.toml`), which rules from scratch with the same tools and more research steps. The log notes each escalation. |
+| `[[world.wiki]]` | Reference wikis the referee may consult: `id`, `name`, `api` (the MediaWiki `api.php` URL, https only) and optionally `about`. The referee gets `wiki_search` and `wiki_page`, limited to these sites; pages are cached in the database. See below. |
 | `catalogs` | Catalog files to load, relative to the world file: `["catalogs/powers.toml"]`. See `[[entry]]`. Only `tn import` reads files; the definition stored with the world includes their entries. |
+
+```toml
+[world]
+name = "Scadrial"
+review = "any use of Allomancy or Feruchemy"
+
+[[world.wiki]]
+id = "coppermind"
+name = "Coppermind"
+api = "https://coppermind.net/w/api.php"
+about = "The Cosmere wiki: magic systems, people and places."
+```
 
 ## `[[region]]`
 

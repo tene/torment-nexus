@@ -71,3 +71,31 @@ impl Store {
         Ok(())
     }
 }
+
+impl Store {
+    /// A cached wiki response for this request URL.
+    pub async fn cached_wiki(&self, url: &str) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar::<_, String>("SELECT body FROM wiki_cache WHERE url = ?")
+                .bind(url)
+                .fetch_optional(self.pool())
+                .await?,
+        )
+    }
+
+    pub async fn put_wiki(&self, url: &str, body: &str) -> Result<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        sqlx::query(
+            "INSERT INTO wiki_cache (url, body, fetched_at) VALUES (?, ?, ?) \
+             ON CONFLICT(url) DO UPDATE SET body = excluded.body, fetched_at = excluded.fetched_at",
+        )
+        .bind(url)
+        .bind(body)
+        .bind(now)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+}

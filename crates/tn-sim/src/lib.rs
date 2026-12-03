@@ -16,6 +16,7 @@ pub mod recognize;
 pub mod resolver;
 pub mod visibility;
 pub mod watchers;
+pub mod wiki;
 pub mod worldbuild;
 
 pub use engine::{Engine, EngineConfig, Growth, StopReason, launch, llm_minds};

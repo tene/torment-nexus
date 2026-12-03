@@ -106,6 +106,26 @@ pub struct WorldMeta {
     /// Read by `WorldFile::load`; empty in a stored definition.
     #[serde(default)]
     pub catalogs: Vec<String>,
+    /// Reference wikis the referee may search and read (design §8.3).
+    #[serde(default, rename = "wiki")]
+    pub wikis: Vec<WikiDef>,
+    /// Which rulings deserve a second, more careful look by the `review`
+    /// model: "any use of magic; anything that grants lasting power".
+    #[serde(default)]
+    pub review: Option<String>,
+}
+
+/// A MediaWiki site the referee may consult. Only declared sites are reachable.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WikiDef {
+    pub id: String,
+    pub name: String,
+    /// The site's api.php URL, e.g. "https://coppermind.net/w/api.php".
+    pub api: String,
+    /// What it covers, for the referee.
+    #[serde(default)]
+    pub about: String,
 }
 
 /// Who makes a development choice (design §11.2).
@@ -1024,6 +1044,21 @@ impl WorldFile {
                         )));
                     }
                 }
+            }
+        }
+        let mut wikis = BTreeSet::new();
+        for w in &self.world.wikis {
+            if w.id.is_empty() || !wikis.insert(w.id.as_str()) {
+                return Err(WorldError::Invalid(format!(
+                    "duplicate or empty wiki id {:?}",
+                    w.id
+                )));
+            }
+            if !w.api.starts_with("https://") {
+                return Err(WorldError::Invalid(format!(
+                    "wiki {}: api must be an https URL",
+                    w.id
+                )));
             }
         }
         if !self.world.catalogs.is_empty() {

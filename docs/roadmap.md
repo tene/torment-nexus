@@ -130,7 +130,8 @@ prefetching places near idle characters with spare budget.
 
 - Done: built-in rulesets (narrative, d20, PbtA), dice as a resolver tool
   with a per-world policy, rulebook documents with search, and a precedent
-  log. Still to do from this group: wiki tools and the review step.
+  log. Also done: wiki tools (allowlisted MediaWiki sites, cached) and the
+  review step (the world says which rulings; the `review` model re-rules).
 - Ruleset plugins (§8.2), dice as a resolver tool with a per-world policy.
 - Rules documents with retrieval, wiki tools with an allowlist and cache,
   precedent log (§8.3).

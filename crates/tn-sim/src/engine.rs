@@ -115,7 +115,14 @@ pub async fn launch(
     )
     .with_improvise(wf.world.improvise)
     .with_mechanics(&wf)
-    .with_cache(Arc::new(store.clone()));
+    .with_cache(Arc::new(store.clone()))
+    .with_wikis(Arc::new(
+        crate::wiki::Wikis::new(
+            wf.world.wikis.clone(),
+            Arc::new(crate::wiki::Http::default()),
+        )
+        .with_cache(store.clone()),
+    ));
     let builder = crate::worldbuild::Worldbuilder::new(
         gateway.clone(),
         wf.world.rules.clone(),
@@ -1930,6 +1937,21 @@ impl Engine {
             }
             self.wake(&effect.perceptions, &acting, &state);
             self.write(d, effect.perceptions).await?;
+        }
+        if let Some((why, call)) = res.reviewed {
+            self.write(
+                EventDraft::new(
+                    self.now,
+                    EventKind::Meta(MetaEvent::Comment {
+                        text: format!("Ruling escalated for review: {why}"),
+                    }),
+                    Visibility::Referee,
+                )
+                .at(loc.clone())
+                .source(Source::Resolver { call }),
+                vec![],
+            )
+            .await?;
         }
         for (question, answer, sources, call) in res.rulings {
             self.write(
