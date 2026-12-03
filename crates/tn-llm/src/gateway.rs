@@ -227,7 +227,17 @@ impl Gateway {
             .spent(&Scope::parse(scope)?, period, now_ms()))
     }
 
-    /// The profile a call would use: the request's override, else the role's default.
+    /// Every model profile, by name.
+    pub fn profiles(&self) -> Vec<(String, ModelProfile)> {
+        let mut out: Vec<_> = self
+            .models
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     /// The profile a role maps to, if any.
     pub fn profile_for_role(&self, role: &str) -> Option<&str> {
         self.roles.get(role).map(String::as_str)

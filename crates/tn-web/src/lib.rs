@@ -26,6 +26,7 @@ mod branches;
 mod inspect;
 mod progress;
 mod runs;
+mod settings;
 mod worlds;
 
 pub use worlds::App;
@@ -44,6 +45,7 @@ pub fn app(app: App) -> Router {
         .merge(inspect::routes())
         .merge(branches::routes())
         .merge(progress::routes())
+        .merge(settings::routes())
         .with_state(app)
 }
 
@@ -141,6 +143,9 @@ label { display:block; font:600 14px system-ui, sans-serif; margin:14px 0 4px; }
 .branchbox form { margin:8px 0; }
 .row { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
 .row input[type=text] { flex:1; min-width:10em; width:auto; }
+.row input.n { flex:0 0 7em; min-width:0; width:7em; }
+.row input.n.w { flex-basis:14em; width:14em; }
+form.setting { border-top:1px solid var(--line); padding-top:8px; margin:8px 0; }
 label.inline { display:inline; font-weight:normal; margin:0; }
 .tree ul { margin:4px 0; padding-left:20px; }
 #working { display:none; font:14px system-ui, sans-serif; color:var(--muted); }
@@ -151,7 +156,7 @@ fn page(title: &str, body: &str) -> Html<String> {
     Html(format!(
         "<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width, initial-scale=1'>\
          <title>{} · Torment Nexus</title><style>{STYLE}</style></head><body>\
-         <header><a href='/'>Torment Nexus</a><a href='/new'>New world</a><a href='/drafts'>Drafts</a></header><main>{body}</main></body></html>",
+         <header><a href='/'>Torment Nexus</a><a href='/new'>New world</a><a href='/drafts'>Drafts</a><a href='/settings'>Settings</a></header><main>{body}</main></body></html>",
         esc(title)
     ))
 }
@@ -778,7 +783,7 @@ async fn story_page(
             unrendered += 1;
         }
     }
-    if unrendered > 0 && app.gateway.is_some() && app.signed_in(&headers) {
+    if unrendered > 0 && app.gateway().is_some() && app.signed_in(&headers) {
         body.push_str(&format!(
             "<form class=runbox method=post action='/s/{branch}/{}/narrate'>\
              {unrendered} scene(s) not narrated yet. Narrate the next \
@@ -875,7 +880,8 @@ async fn narrate(
     if let Err(r) = app.gate(&headers, &back) {
         return Ok(r);
     }
-    let gw = app
+    let live = app.live();
+    let gw = live
         .gateway
         .clone()
         .ok_or_else(|| WebError("narration needs a model: check torment.toml".into()))?;
@@ -897,7 +903,7 @@ async fn narrate(
         .map_err(|_| WebError("not a branch id".into()))?;
     let b = app.store.branch(branch).await?;
     let wf = tn_world::load_definition(&app.store, b.world).await?;
-    let profile = [wf.world.tone.trim(), app.story_content.trim()]
+    let profile = [wf.world.tone.trim(), live.story_content.trim()]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
@@ -920,7 +926,7 @@ async fn narrate(
         Some(&narrator),
         branch,
         &who,
-        &app.story_style,
+        &live.story_style,
         &profile,
         max_scenes,
     )

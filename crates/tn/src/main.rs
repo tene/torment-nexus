@@ -3,7 +3,7 @@
 //! Commands check configuration, make test calls through the metered gateway,
 //! import worlds, run the simulation under a spend cap, and read the log.
 
-mod config;
+use tn_config as config;
 mod show;
 
 use std::path::PathBuf;
@@ -393,9 +393,11 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Serve { addr } => {
-            let password = std::env::var("TN_WEB_PASSWORD")
+            let from_env = std::env::var("TN_WEB_PASSWORD")
                 .ok()
-                .filter(|p| !p.is_empty())
+                .filter(|p| !p.is_empty());
+            let password_from_env = from_env.is_some();
+            let password = from_env
                 .or(cfg.web.password.clone())
                 .filter(|p| !p.is_empty());
             let gateway = match Gateway::from_config(&cfg.llm, Arc::new(store.clone())).await {
@@ -415,10 +417,13 @@ async fn main() -> Result<()> {
                     "Serving at http://{addr}/ (read-only; set TN_WEB_PASSWORD or [web] password to make worlds)"
                 );
             }
-            let mut app = tn_web::App::new(store, gateway, password);
-            app.generation_max_usd = cfg.web.generation_max_usd;
-            app.story_style = cfg.story.style.clone();
-            app.story_content = cfg.story.content.clone();
+            let app = tn_web::App::new(store, gateway, password)
+                .with_settings(
+                    cfg.web.generation_max_usd,
+                    cfg.story.style.clone(),
+                    cfg.story.content.clone(),
+                )
+                .with_config_file(cli.config.clone(), password_from_env);
             axum::serve(listener, tn_web::app(app)).await?;
             Ok(())
         }

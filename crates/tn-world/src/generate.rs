@@ -62,17 +62,22 @@ fn system() -> String {
 
 /// Write a new world file from a description, or revise `current` by
 /// `instructions`. Up to three attempts, each told why the last didn't load.
+/// `profile` picks a model profile instead of the `worldbuild` role's.
 pub async fn generate(
     gateway: &Gateway,
     ctx: &CallContext,
     description: &str,
     current: Option<&str>,
     instructions: Option<&str>,
+    profile: Option<&str>,
 ) -> Result<Generated, LlmError> {
-    let role = ROLES
-        .iter()
-        .find(|r| gateway.profile_for_role(r).is_some())
-        .ok_or_else(|| LlmError::UnknownRole("worldbuild".into()))?;
+    let role = match profile {
+        Some(_) => &ROLES[0],
+        None => ROLES
+            .iter()
+            .find(|r| gateway.profile_for_role(r).is_some())
+            .ok_or_else(|| LlmError::UnknownRole("worldbuild".into()))?,
+    };
     let ctx = CallContext {
         role: (*role).into(),
         ..ctx.clone()
@@ -92,6 +97,9 @@ pub async fn generate(
         .system_cached(system())
         .user(ask)
         .max_tokens(16000);
+    if let Some(p) = profile {
+        req = req.profile(p);
+    }
     let mut calls = Vec::new();
     let mut last = Generated {
         toml: current.unwrap_or_default().to_owned(),
@@ -199,9 +207,16 @@ description = "An old keeper."
         mock.push_text(&format!("```toml\n{broken}```"), 10, 10);
         mock.push_text(&format!("```toml\n{SMALL}```"), 10, 10);
         let gw = gateway(mock.clone()).await;
-        let g = generate(&gw, &CallContext::default(), "a lighthouse", None, None)
-            .await
-            .unwrap();
+        let g = generate(
+            &gw,
+            &CallContext::default(),
+            "a lighthouse",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(g.problem, None);
         assert_eq!(g.calls.len(), 2);
         check(&g.toml).unwrap();
@@ -224,6 +239,7 @@ description = "An old keeper."
             "a lighthouse",
             Some(SMALL),
             Some("add a gull"),
+            None,
         )
         .await
         .unwrap();
@@ -238,7 +254,7 @@ description = "An old keeper."
             mock.push_text("```toml\n[world]\n```", 10, 10);
         }
         let gw = gateway(mock).await;
-        let g = generate(&gw, &CallContext::default(), "x", None, None)
+        let g = generate(&gw, &CallContext::default(), "x", None, None, None)
             .await
             .unwrap();
         assert!(g.problem.is_some());

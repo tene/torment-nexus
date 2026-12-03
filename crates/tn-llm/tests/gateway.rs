@@ -298,3 +298,45 @@ async fn past_spend_counts_after_restart_and_profile_override() {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn backends_list_their_models() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "object": "list",
+            "data": [{"id": "qwen3:8b"}, {"id": "llama3.1"}]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("x-api-key", "test-key"))
+        .and(query_param("after_id", "claude-b"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": "claude-c"}], "has_more": false, "last_id": "claude-c"
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("x-api-key", "test-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": "claude-b"}, {"id": "claude-a"}], "has_more": true, "last_id": "claude-b"
+        })))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    let cfg = config(&server.uri(), &server.uri());
+    let local = tn_llm::list_models("local", &cfg.backends["local"])
+        .await
+        .unwrap();
+    assert_eq!(local, ["llama3.1", "qwen3:8b"]);
+    let anthropic = tn_llm::list_models("anthropic", &cfg.backends["anthropic"])
+        .await
+        .unwrap();
+    assert_eq!(anthropic, ["claude-a", "claude-b", "claude-c"]);
+}

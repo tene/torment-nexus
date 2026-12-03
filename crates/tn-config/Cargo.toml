@@ -1,0 +1,17 @@
+[package]
+name = "tn-config"
+description = "torment.toml: loading, validating and editing it in place"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+tn-llm.workspace = true
+tn-story.workspace = true
+toml.workspace = true
+toml_edit = "0.22"
+
+[dev-dependencies]
+tempfile.workspace = true

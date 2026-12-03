@@ -10,6 +10,7 @@ axum.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tn-config.workspace = true
 tn-core.workspace = true
 tn-llm.workspace = true
 tn-sim.workspace = true
@@ -23,3 +24,5 @@ ulid.workspace = true
 [dev-dependencies]
 toml.workspace = true
 tower = { version = "0.5", features = ["util"] }
+wiremock.workspace = true
+tempfile.workspace = true
