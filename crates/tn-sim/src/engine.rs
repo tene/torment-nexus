@@ -37,6 +37,8 @@ pub struct EngineConfig {
     /// Start building an unexplored place when someone sets off toward it,
     /// rather than when they arrive.
     pub prefetch: bool,
+    /// Judge deeds against watchers' questions every this many beats.
+    pub judge_every: u32,
 }
 
 impl Default for EngineConfig {
@@ -47,6 +49,7 @@ impl Default for EngineConfig {
             max_beats: None,
             until: None,
             prefetch: true,
+            judge_every: 5,
         }
     }
 }
@@ -116,6 +119,7 @@ pub async fn launch(
         wf.world.tone.clone(),
         ctx.clone(),
     );
+    let judge = crate::watchers::Judge::new(gateway.clone(), ctx.clone());
     let cartographer = crate::cartographer::Cartographer::new(
         gateway.clone(),
         wf.world.rules.clone(),
@@ -133,7 +137,8 @@ pub async fn launch(
             builder,
             mind_for: Box::new(mind_for),
             cartographer: Some(cartographer),
-        }))
+        })
+        .with_judge(judge))
 }
 
 /// Makes minds for people created mid-story: NPC minds unless their `mind`
@@ -207,6 +212,13 @@ pub struct Engine {
     grown: u32,
     /// Places being built ahead of a traveller's arrival, by exit.
     prefetched: BTreeMap<EntityId, tokio::task::JoinHandle<Prefetch>>,
+    /// Judges watchers with fuzzy conditions, if set.
+    judge: Option<crate::watchers::Judge>,
+    /// Deeds waiting to be judged.
+    deeds: Vec<crate::watchers::Deed>,
+    beats_since_judged: u32,
+    /// A judged watcher ended the scenario.
+    ended: Option<String>,
 }
 
 type Prefetch = Result<Result<crate::worldbuild::Built, String>, LlmError>;
@@ -240,6 +252,12 @@ fn budget_reason(e: &SimError) -> Option<String> {
 
 impl Engine {
     /// Let characters explore unexplored exits, generating places as they go.
+    /// Judge deeds against watchers with a `judge` question.
+    pub fn with_judge(mut self, judge: crate::watchers::Judge) -> Self {
+        self.judge = Some(judge);
+        self
+    }
+
     pub fn with_growth(mut self, growth: Growth) -> Self {
         self.growth = Some(growth);
         self
@@ -289,6 +307,10 @@ impl Engine {
             growth: None,
             grown: 0,
             prefetched: BTreeMap::new(),
+            judge: None,
+            deeds: Vec::new(),
+            beats_since_judged: 0,
+            ended: None,
         })
     }
 
@@ -382,7 +404,8 @@ impl Engine {
 
     fn watcher_fired(&self, state: &WorldState) -> Option<String> {
         self.world.watchers.iter().find_map(|w| {
-            (w.effect == "end_scenario" && watcher_holds(w, state)).then(|| w.description.clone())
+            (w.effect() == "end_scenario" && w.judge.is_none() && watcher_holds(w, state))
+                .then(|| w.description.clone())
         })
     }
 
@@ -394,7 +417,9 @@ impl Engine {
             .world
             .watchers
             .iter()
-            .filter(|w| w.effect == "set_prop" && !self.fired.contains(&w.id))
+            .filter(|w| {
+                w.effect() == "set_prop" && w.judge.is_none() && !self.fired.contains(&w.id)
+            })
             .filter(|w| watcher_holds(w, &state))
             .filter_map(|w| Some((w.id.clone(), w.set.as_ref()?.op(), w.description.clone())))
             .collect();
@@ -441,6 +466,129 @@ impl Engine {
         }
         Ok(())
     }
+
+    /// Award reward watchers whose conditions now hold, once per earner.
+    async fn fire_rewards(&mut self) -> Result<(), SimError> {
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let due: Vec<(EntityId, String)> = self
+            .world
+            .watchers
+            .iter()
+            .filter(|w| w.effect() == "reward" && w.judge.is_none())
+            .filter(|w| watcher_holds(w, &state))
+            .filter_map(|w| {
+                let who = w.who.clone().or_else(|| {
+                    w.when.iter().map(|c| c.entity.clone()).find(|e| {
+                        state
+                            .get(&e.as_str().into())
+                            .is_some_and(|x| x.kind == EntityKind::Character)
+                    })
+                })?;
+                let who = EntityId::from(who.as_str());
+                (!crate::watchers::has_earned(&state, &who, &w.id)).then(|| (who, w.id.clone()))
+            })
+            .collect();
+        for (who, id) in due {
+            self.grant(&who, &id, None).await?;
+        }
+        Ok(())
+    }
+
+    /// Ask the judge about the deeds since it last ran.
+    async fn judge_deeds(&mut self) -> Result<(), SimError> {
+        self.beats_since_judged = 0;
+        if self.deeds.is_empty() {
+            return Ok(());
+        }
+        let deeds = std::mem::take(&mut self.deeds);
+        let Some(judge) = &self.judge else {
+            return Ok(());
+        };
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let (verdicts, call) = judge.judge(&self.world, &state, &deeds).await?;
+        for v in verdicts {
+            tracing::info!(watcher = %v.watcher, character = %v.character, why = %v.why, ?call, "judged");
+            self.grant(&v.character, &v.watcher, Some(v.why)).await?;
+        }
+        Ok(())
+    }
+
+    /// A watcher fires for `who`: rewards, quest progress, notices, and anyone
+    /// it notifies.
+    async fn grant(
+        &mut self,
+        who: &EntityId,
+        watcher: &str,
+        why: Option<String>,
+    ) -> Result<(), SimError> {
+        let Some(w) = self
+            .world
+            .watchers
+            .iter()
+            .find(|w| w.id == watcher)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let (_, state) = self.store.head_state(self.branch).await?;
+        if crate::watchers::has_earned(&state, who, &w.id) {
+            return Ok(());
+        }
+        let award = crate::watchers::award(&state, &self.world, who, &w);
+        let source = Source::Watcher {
+            watcher: w.id.clone(),
+        };
+        let mut draft = EventDraft::new(
+            self.now,
+            EventKind::StateChange(award.ops.clone()),
+            Visibility::System,
+        )
+        .by(who.clone())
+        .source(source.clone());
+        if let Some(l) = state.location_of(who) {
+            draft = draft.at(l.clone());
+        }
+        self.write(draft, vec![]).await?;
+        tracing::info!(watcher = %w.id, character = %who, why = why.as_deref().unwrap_or(""), "watcher fired");
+        for text in award.notices {
+            self.whisper(who, text, source.clone()).await?;
+        }
+        let message = w
+            .message
+            .clone()
+            .unwrap_or_else(|| format!("{} has done it: {}.", name_of(&state, who), w.description));
+        for n in &w.notify {
+            self.whisper(&EntityId::from(n.as_str()), message.clone(), source.clone())
+                .await?;
+        }
+        if w.effect() == "end_scenario" {
+            self.ended = Some(format!("{} ({})", w.description, name_of(&state, who)));
+        }
+        Ok(())
+    }
+
+    /// Tell a character something from outside the story.
+    async fn whisper(
+        &mut self,
+        to: &EntityId,
+        text: String,
+        source: Source,
+    ) -> Result<(), SimError> {
+        self.write(
+            EventDraft::new(
+                self.now,
+                EventKind::Meta(MetaEvent::Whisper {
+                    to: to.clone(),
+                    text,
+                }),
+                Visibility::private(to.clone()),
+            )
+            .source(source),
+            vec![],
+        )
+        .await?;
+        Ok(())
+    }
 }
 
 fn watcher_holds(w: &tn_world::WatcherDef, state: &WorldState) -> bool {
@@ -481,6 +629,10 @@ impl Engine {
                 return Ok(StopReason::Stopped);
             }
             if let Some(reason) = self.step().await? {
+                // Judge what's left, so deeds near the end still count.
+                if !matches!(reason, StopReason::Budget(_)) && !self.deeds.is_empty() {
+                    self.judge_deeds().await?;
+                }
                 return Ok(reason);
             }
         }
@@ -489,6 +641,14 @@ impl Engine {
     /// Run one beat. Returns a reason when the run should stop.
     pub async fn step(&mut self) -> Result<Option<StopReason>, SimError> {
         self.fire_setters().await?;
+        self.fire_rewards().await?;
+        if let Some(reason) = self.ended.take() {
+            self.meta(MetaEvent::ScenarioEnd {
+                reason: reason.clone(),
+            })
+            .await?;
+            return Ok(Some(StopReason::ScenarioEnd(reason)));
+        }
         let (_, state) = self.store.head_state(self.branch).await?;
         if let Some(reason) = self.watcher_fired(&state) {
             self.meta(MetaEvent::ScenarioEnd {
@@ -614,6 +774,20 @@ impl Engine {
             }
         }
         self.prefetch().await?;
+        self.beats_since_judged += 1;
+        if self.beats_since_judged >= self.config.judge_every.max(1)
+            && let Err(e) = self.judge_deeds().await
+        {
+            if let Some(reason) = budget_reason(&e) {
+                self.meta(MetaEvent::BudgetPause {
+                    scope: "llm".into(),
+                    reason: reason.clone(),
+                })
+                .await?;
+                return Ok(Some(StopReason::Budget(reason)));
+            }
+            return Err(e);
+        }
         Ok(None)
     }
 
@@ -1312,12 +1486,31 @@ impl Engine {
                 Some(call) => Source::Resolver { call: Some(call) },
                 None => Source::Engine,
             };
-            let mut d = EventDraft::new(self.now, effect.kind, effect.visibility)
+            let mut d = EventDraft::new(self.now, effect.kind.clone(), effect.visibility)
                 .at(loc.clone())
                 .by(effect.actor.clone())
                 .source(source);
             if let Some(c) = caused {
                 d = d.caused_by(c);
+            }
+            // Kept for the judge, if any watcher might care.
+            let line = match &effect.kind {
+                EventKind::Outcome { summary, .. } => Some(summary.clone()),
+                EventKind::Speech { text, .. } => Some(format!(
+                    "{} says: \"{text}\"",
+                    name_of(&state, &effect.actor)
+                )),
+                _ => None,
+            };
+            if let Some(line) = line
+                && self.judge.is_some()
+                && self.world.watchers.iter().any(|w| w.judge.is_some())
+            {
+                self.deeds.push(crate::watchers::Deed {
+                    actor: effect.actor.clone(),
+                    location: Some(loc.clone()),
+                    line: format!("[{}] at {}: {line}", self.now, name_of(&state, loc)),
+                });
             }
             self.wake(&effect.perceptions, &acting, &state);
             self.write(d, effect.perceptions).await?;

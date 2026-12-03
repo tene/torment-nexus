@@ -135,6 +135,9 @@ prefetching places near idle characters with spare budget.
 - Rules documents with retrieval, wiki tools with an allowlist and cache,
   precedent log (§8.3).
 - Review step for big rulings.
+- Done: watchers with LLM judges (batched, filtered by who and where),
+  rewards (XP, sheet text, items, achievements), quests offered and completed,
+  notifications.
 - Watchers with LLM judges, quests, achievements, XP, sheet changes as rewards
   (§11.1).
 - Development choices: pending choices, the `choose` tool, validation and
