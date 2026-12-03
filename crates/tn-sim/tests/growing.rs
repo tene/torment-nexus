@@ -1,7 +1,7 @@
 //! Exploring a growing world: walking an unexplored track builds the place at
 //! its end (merging another track that leads there too), the traveller arrives
 //! and sees it, the people made with it get minds and act, and the
-//! worldbuilder's facts are kept. A place that can't be built turns them back.
+//! worldbuilder's facts are kept, and related facts from elsewhere are found. A place that can't be built turns them back.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -139,6 +139,7 @@ async fn engine(
                 volume: Default::default(),
             }])) as Arc<dyn Mind>
         }),
+        cartographer: None,
     })
 }
 
@@ -156,11 +157,37 @@ async fn walking_into_the_unknown_builds_a_place() {
     let store = Store::open_in_memory().await.unwrap();
     let wf = WorldFile::parse(WORLD).unwrap();
     let (_, branch) = tn_world::import(&store, &wf).await.unwrap();
+    // Facts from elsewhere: the one about the hills is found by relevance.
+    for text in [
+        "Shepherds on the hills fear the old barrow.",
+        "The southern port charges a heavy salt tax.",
+    ] {
+        store
+            .append(
+                branch.id,
+                tn_core::EventDraft::new(
+                    wf.start_time(),
+                    EventKind::LoreFact(tn_core::LoreFact {
+                        text: text.into(),
+                        subjects: vec![],
+                        location: None,
+                        region: None,
+                        tags: vec![],
+                    }),
+                    tn_core::Visibility::Referee,
+                ),
+                vec![],
+            )
+            .await
+            .unwrap();
+    }
     let mut e = engine(&store, &wf, branch.id, go_north(), |req| {
         let tools: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
         if tools == ["plan_place"] {
             let text = format!("{:?}", req.messages);
             assert!(text.contains("[mill_path]"), "the plan sees the other track");
+            assert!(text.contains("old barrow"), "related lore: {text}");
+            assert!(!text.contains("salt tax"), "unrelated lore: {text}");
             return Ok(MockBackend::tool_call(
                 "plan_place",
                 json!({"name": "Hill Farm", "gist": "Where the track and the stream path meet.",
@@ -252,4 +279,126 @@ async fn a_place_that_cannot_be_built_turns_the_traveller_back() {
         state.get(&"north_track".into()).unwrap().target,
         Some(ExitTarget::Stub { .. })
     ));
+}
+
+#[tokio::test]
+async fn enough_new_facts_rewrite_the_region_summary() {
+    let store = Store::open_in_memory().await.unwrap();
+    let wf = WorldFile::parse(WORLD).unwrap();
+    let (_, branch) = tn_world::import(&store, &wf).await.unwrap();
+    for i in 0..7 {
+        store
+            .append(
+                branch.id,
+                tn_core::EventDraft::new(
+                    wf.start_time(),
+                    EventKind::LoreFact(tn_core::LoreFact {
+                        text: format!("Vale fact {i}."),
+                        subjects: vec![],
+                        location: None,
+                        region: Some("vale".into()),
+                        tags: vec![],
+                    }),
+                    tn_core::Visibility::Referee,
+                ),
+                vec![],
+            )
+            .await
+            .unwrap();
+    }
+    // The new place adds the eighth fact, which triggers the fold.
+    let mut e = engine(&store, &wf, branch.id, go_north(), |req| {
+        let tools: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
+        match tools.as_slice() {
+            ["plan_place"] => Ok(MockBackend::tool_call(
+                "plan_place",
+                json!({"name": "Hill Farm", "gist": "A farm.", "region": "vale"}),
+            )),
+            ["describe_place"] => Ok(MockBackend::tool_call(
+                "describe_place",
+                json!({"description": "A farm.", "facts": ["Hill Farm grows barley."]}),
+            )),
+            ["update_summary"] => {
+                let text = format!("{:?}", req.messages);
+                assert!(
+                    text.contains("Vale fact 0") && text.contains("Hill Farm grows barley"),
+                    "{text}"
+                );
+                assert!(text.contains("A green farming valley"), "{text}");
+                Ok(MockBackend::tool_call(
+                    "update_summary",
+                    json!({"summary": "A green valley of farms, with barley on the hills."}),
+                ))
+            }
+            other => panic!("unexpected request {other:?}"),
+        }
+    })
+    .await;
+    e.run().await.unwrap();
+    let (_, state) = store.head_state(branch.id).await.unwrap();
+    let vale = state.get(&"vale".into()).unwrap();
+    assert_eq!(
+        vale.prop_str("summary"),
+        Some("A green valley of farms, with barley on the hills.")
+    );
+    assert!(
+        vale.props
+            .get("folded_seq")
+            .and_then(|v| v.as_u64())
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn the_place_is_built_while_the_traveller_is_on_the_way() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let store = Store::open_in_memory().await.unwrap();
+    let wf = WorldFile::parse(WORLD).unwrap();
+    let (_, branch) = tn_world::import(&store, &wf).await.unwrap();
+    let plans = Arc::new(AtomicUsize::new(0));
+    let counted = plans.clone();
+    let mut e = engine(&store, &wf, branch.id, go_north(), move |req| {
+        let tools: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
+        match tools.as_slice() {
+            ["plan_place"] => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(MockBackend::tool_call(
+                    "plan_place",
+                    json!({"name": "Hill Farm", "gist": "A farm."}),
+                ))
+            }
+            ["describe_place"] => Ok(MockBackend::tool_call(
+                "describe_place",
+                json!({"description": "A farm."}),
+            )),
+            other => panic!("unexpected request {other:?}"),
+        }
+    })
+    .await;
+    // Ivy sets off; the build starts straight away.
+    e.step().await.unwrap();
+    let (_, state) = store.head_state(branch.id).await.unwrap();
+    assert_eq!(
+        state.get(&"ivy".into()).unwrap().container,
+        Some(EntityId::from("north_track")),
+        "still on the way"
+    );
+    for _ in 0..50 {
+        if plans.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(plans.load(Ordering::SeqCst), 1);
+    e.run().await.unwrap();
+    let (_, state) = store.head_state(branch.id).await.unwrap();
+    assert_eq!(
+        state.location_of(&"ivy".into()),
+        Some(&EntityId::from("hill_farm"))
+    );
+    assert_eq!(
+        plans.load(Ordering::SeqCst),
+        1,
+        "built once, not again on arrival"
+    );
 }

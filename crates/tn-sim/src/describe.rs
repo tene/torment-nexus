@@ -168,7 +168,7 @@ pub fn exists_at(state: &WorldState, loc: &EntityId, reference: &str) -> bool {
     })
 }
 
-fn exit_label(state: &WorldState, exit: &Entity) -> String {
+pub(crate) fn exit_label(state: &WorldState, exit: &Entity) -> String {
     let dir = exit
         .prop_str("direction")
         .map(|d| format!(" ({d})"))

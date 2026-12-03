@@ -18,11 +18,25 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tn_core::{Entity, EntityId, EntityKind, ExitTarget, LlmCallId, Props, StateOp, WorldState};
+use tn_core::{
+    Entity, EntityId, EntityKind, ExitTarget, LlmCallId, LoreFact, Props, StateOp, WorldState,
+};
 use tn_llm::{CallContext, CompletionRequest, ContentBlock, Gateway, LlmError, Message, ToolDef};
 use tn_world::geo;
 
 use crate::describe::description;
+
+/// Most recent facts about the area given to the worldbuilder.
+const LOCAL_LORE: usize = 30;
+/// Most facts from farther away, chosen by relevance.
+const RELATED_LORE: usize = 15;
+
+/// Roles tried in order for folding facts into region summaries.
+const FOLD_ROLES: &[&str] = &["summarize", "worldbuild", "resolver", "narrator", "player"];
+/// A region's summary is rewritten once this many new facts are about it.
+pub const FOLD_AFTER: usize = 8;
+/// The prop on a region holding the seq of the last fact folded into it.
+pub const FOLDED_SEQ: &str = "folded_seq";
 
 /// Roles tried in order for building places.
 const ROLES: &[&str] = &["worldbuild", "resolver", "narrator", "player"];
@@ -38,6 +52,7 @@ pub struct Built {
     pub calls: Vec<LlmCallId>,
 }
 
+#[derive(Clone)]
 pub struct Worldbuilder {
     gateway: Arc<Gateway>,
     ctx: CallContext,
@@ -410,6 +425,117 @@ impl Worldbuilder {
         )
     }
 
+    /// Fold facts established since a region's summary was written into a new
+    /// summary. None when the answer couldn't be used.
+    pub async fn fold_region(
+        &self,
+        region: &Entity,
+        facts: &[String],
+    ) -> Result<Option<(String, LlmCallId)>, LlmError> {
+        let role = FOLD_ROLES
+            .iter()
+            .find(|r| self.gateway.profile_for_role(r).is_some())
+            .ok_or_else(|| LlmError::UnknownRole("summarize".into()))?;
+        let ctx = CallContext {
+            role: (*role).into(),
+            ..self.ctx.clone()
+        };
+        let summary = region.prop_str("summary").unwrap_or("").trim();
+        let ask = format!(
+            "The region {} [{}] is summarized as:\n{}\n\nFacts established since:\n{}\n\n\
+             Rewrite the summary so it stays true to everything above and covers what matters for \
+             making more places here: geography, settlements, people and factions, dangers, history, \
+             notable places. Keep it under 250 words. Call update_summary once.",
+            region.name,
+            region.id,
+            if summary.is_empty() {
+                "(none yet)"
+            } else {
+                summary
+            },
+            facts
+                .iter()
+                .map(|f| format!("- {f}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let req = CompletionRequest::new()
+            .system_cached(self.system())
+            .user(ask)
+            .tool(ToolDef {
+                name: "update_summary".into(),
+                description: "Replace the region's summary.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {"summary": {"type": "string"}},
+                    "required": ["summary"]
+                }),
+            })
+            .max_tokens(1500);
+        let out = self.gateway.complete(&ctx, &req).await?;
+        let call = LlmCallId(out.id);
+        let text = out
+            .response
+            .tool_uses()
+            .find(|(_, n, _)| *n == "update_summary")
+            .and_then(|(_, _, i)| i.get("summary").and_then(Value::as_str).map(str::to_owned));
+        Ok(text
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .map(|t| (t, call)))
+    }
+
+    /// What the worldbuilder should know when building beyond `stub`: the
+    /// latest facts about places nearby and the regions around them, plus the
+    /// facts from anywhere in the world most related to the hint, the regions
+    /// and the names of places nearby (by embedding when an `embedding` role is
+    /// configured, otherwise by shared words).
+    pub async fn lore_for(
+        &self,
+        cache: &dyn crate::memory::EmbeddingCache,
+        state: &WorldState,
+        stub: &Entity,
+        facts: &[LoreFact],
+    ) -> Result<Vec<String>, crate::SimError> {
+        let near = nearby(state, stub);
+        let origin = stub.container.as_ref().and_then(|c| state.get(c));
+        let regions: Vec<&Entity> = origin.map(|o| geo::regions(state, o)).unwrap_or_default();
+        let region_ids: Vec<&EntityId> = regions.iter().map(|r| &r.id).collect();
+        let (local, far): (Vec<&LoreFact>, Vec<&LoreFact>) = facts.iter().partition(|f| {
+            f.location.as_ref().is_some_and(|l| near.contains(l))
+                || f.region.as_ref().is_some_and(|r| region_ids.contains(&r))
+        });
+        let local = &local[local.len().saturating_sub(LOCAL_LORE)..];
+        let mut query = vec![stub.name.clone()];
+        if let Some(ExitTarget::Stub { hint }) = &stub.target {
+            query.push(hint.clone());
+        }
+        query.extend(regions.iter().map(|r| r.name.clone()));
+        query.extend(
+            near.iter()
+                .filter_map(|id| state.get(id))
+                .map(|l| l.name.clone()),
+        );
+        let far_texts: Vec<String> = far.iter().map(|f| f.text.clone()).collect();
+        let profile = self.gateway.profile_for_role("embedding");
+        let hits = crate::memory::rank(
+            &self.gateway,
+            profile,
+            cache,
+            &query.join("; "),
+            &far_texts,
+            RELATED_LORE,
+        )
+        .await?;
+        let mut out: Vec<String> = hits.into_iter().map(|i| far_texts[i].clone()).collect();
+        for f in local {
+            if !out.contains(&f.text) {
+                out.push(f.text.clone());
+            }
+        }
+        Ok(out)
+    }
+
     /// Make the place `stub` leads to. Each pass is retried with its problem
     /// until the result fits the world, up to three times.
     pub async fn build(
@@ -615,7 +741,7 @@ fn ways_out(state: &WorldState, exit: &Entity, plan: &Plan) -> Vec<String> {
     out
 }
 
-fn opposite(direction: Option<&str>) -> Option<String> {
+pub(crate) fn opposite(direction: Option<&str>) -> Option<String> {
     let d = direction?.trim().to_lowercase();
     Some(
         match d.as_str() {

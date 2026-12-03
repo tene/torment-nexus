@@ -6,10 +6,12 @@
 //! everything else. Older entries can then be recalled by semantic search over
 //! embeddings, cached by content.
 
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
 use tn_core::{EventKind, LlmCallId, MetaEvent};
 use tn_llm::{CallContext, CompletionRequest, Gateway, ToolDef};
-use tn_store::{Perspective, text_hash};
+use tn_store::{Perspective, Store, text_hash};
 
 use crate::SimError;
 
@@ -197,6 +199,45 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+/// Where embeddings are cached: the store, or a character's perspective on it.
+#[async_trait::async_trait]
+pub trait EmbeddingCache: Sync {
+    async fn cached(
+        &self,
+        model: &str,
+        hashes: &[String],
+    ) -> Result<HashMap<String, Vec<f32>>, SimError>;
+    async fn put(&self, model: &str, items: &[(String, Vec<f32>)]) -> Result<(), SimError>;
+}
+
+#[async_trait::async_trait]
+impl EmbeddingCache for Perspective {
+    async fn cached(
+        &self,
+        model: &str,
+        hashes: &[String],
+    ) -> Result<HashMap<String, Vec<f32>>, SimError> {
+        Ok(self.cached_embeddings(model, hashes).await?)
+    }
+    async fn put(&self, model: &str, items: &[(String, Vec<f32>)]) -> Result<(), SimError> {
+        Ok(self.put_embeddings(model, items).await?)
+    }
+}
+
+#[async_trait::async_trait]
+impl EmbeddingCache for Store {
+    async fn cached(
+        &self,
+        model: &str,
+        hashes: &[String],
+    ) -> Result<HashMap<String, Vec<f32>>, SimError> {
+        Ok(self.cached_embeddings(model, hashes).await?)
+    }
+    async fn put(&self, model: &str, items: &[(String, Vec<f32>)]) -> Result<(), SimError> {
+        Ok(self.put_embeddings(model, items).await?)
+    }
+}
+
 /// The `k` candidates most similar to `query`, by embedding when a profile is
 /// given, otherwise by shared words. Results keep their original order.
 pub async fn recall(
@@ -207,6 +248,25 @@ pub async fn recall(
     candidates: &[Entry],
     k: usize,
 ) -> Result<Vec<Entry>, SimError> {
+    let texts: Vec<String> = candidates.iter().map(|c| c.text.clone()).collect();
+    Ok(rank(gateway, embed_profile, p, query, &texts, k)
+        .await?
+        .into_iter()
+        .map(|i| candidates[i].clone())
+        .collect())
+}
+
+/// Indexes of the `k` texts most similar to `query`, in their original order:
+/// by embedding when a profile is given (cached by content), otherwise by
+/// shared words. Texts with nothing in common with the query are left out.
+pub async fn rank(
+    gateway: &Gateway,
+    embed_profile: Option<&str>,
+    cache: &dyn EmbeddingCache,
+    query: &str,
+    candidates: &[String],
+    k: usize,
+) -> Result<Vec<usize>, SimError> {
     if candidates.is_empty() || k == 0 || query.trim().is_empty() {
         return Ok(Vec::new());
     }
@@ -215,10 +275,10 @@ pub async fn recall(
             let key = gateway
                 .embedding_key(profile)
                 .unwrap_or_else(|| profile.to_owned());
-            let mut texts: Vec<String> = candidates.iter().map(|c| c.text.clone()).collect();
+            let mut texts: Vec<String> = candidates.to_vec();
             texts.push(query.to_owned());
             let hashes: Vec<String> = texts.iter().map(|t| text_hash(t)).collect();
-            let mut cached = p.cached_embeddings(&key, &hashes).await?;
+            let mut cached = cache.cached(&key, &hashes).await?;
             let missing: Vec<usize> = (0..texts.len())
                 .filter(|i| !cached.contains_key(&hashes[*i]))
                 .collect();
@@ -230,14 +290,13 @@ pub async fn recall(
                     .zip(vecs)
                     .map(|(i, v)| (hashes[*i].clone(), v))
                     .collect();
-                p.put_embeddings(&key, &fresh).await?;
+                cache.put(&key, &fresh).await?;
                 cached.extend(fresh);
             }
             let q = &cached[hashes.last().expect("query")];
-            candidates
+            hashes[..candidates.len()]
                 .iter()
-                .zip(&hashes)
-                .map(|(_, h)| cosine(q, &cached[h]))
+                .map(|h| cosine(q, &cached[h]))
                 .collect()
         }
         None => {
@@ -251,7 +310,7 @@ pub async fn recall(
             let q = words(query);
             candidates
                 .iter()
-                .map(|c| words(&c.text).intersection(&q).count() as f32)
+                .map(|c| words(c).intersection(&q).count() as f32)
                 .collect()
         }
     };
@@ -259,7 +318,7 @@ pub async fn recall(
     idx.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
     idx.truncate(k);
     idx.sort_unstable();
-    Ok(idx.into_iter().map(|i| candidates[i].clone()).collect())
+    Ok(idx)
 }
 
 #[cfg(test)]

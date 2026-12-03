@@ -62,7 +62,8 @@ unrendered scenes, under a cap you set.
 Worlds can grow as characters explore them. An exit with a `hint` and no `to`
 is unexplored: the first time someone goes through, the worldbuilder makes the
 place beyond to fit its region, its neighbours and what's already known, with
-its own people and further unexplored ways. [worlds/frontier.toml](worlds/frontier.toml)
+its own people and further unexplored ways, and a cartographer pass links
+places that end up close together. [worlds/frontier.toml](worlds/frontier.toml)
 is a small settlement surrounded by unexplored country to try it with, and
 each branch has a **Map**.
 
