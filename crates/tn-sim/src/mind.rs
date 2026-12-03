@@ -571,8 +571,23 @@ impl Mind for LlmMind {
                 channels.join("\n- ")
             )
         };
+        let progress = match p.own_entity().await? {
+            Some(me) => {
+                let mut out = String::new();
+                let quests = crate::watchers::quest_lines(&me);
+                if !quests.is_empty() {
+                    out.push_str("\n\nYour quests:\n- ");
+                    out.push_str(&quests.join("\n- "));
+                }
+                if let Some(xp) = me.props.get(crate::watchers::XP).and_then(Value::as_i64) {
+                    out.push_str(&format!("\n\nExperience: {xp} XP."));
+                }
+                out
+            }
+            None => String::new(),
+        };
         let user = format!(
-            "What you remember, oldest first:\n{}\n\nYou are carrying: {}.{channels}\n\nIt is now {} ({}). What do you do next?",
+            "What you remember, oldest first:\n{}\n\nYou are carrying: {}.{channels}{progress}\n\nIt is now {} ({}). What do you do next?",
             if transcript.is_empty() {
                 "(nothing yet)".into()
             } else {

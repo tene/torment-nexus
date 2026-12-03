@@ -174,16 +174,71 @@ letter thread, a pair of sending stones, a gossip board.
 
 ## `[[watcher]]`
 
-A condition that ends the scenario when it becomes true.
+A standing check on the story, with effects: ending the scenario, changing a
+property, or rewarding whoever earned it.
 
 | Field | Meaning |
 | --- | --- |
-| `id`, `description` | Required. The description is shown when it fires. |
-| `when` | A list of conditions that must all hold: `{ entity = "<id>", at = "<location id>" }` (the entity is in that location, carried or not), or `{ entity = "<id>", within = "<id>" }` (the entity is inside that location, character or container, at any depth). |
-| `effect` | `"end_scenario"` (the default) or `"set_prop"`. |
+| `id`, `description` | Required. The description is shown when it fires, and is the achievement's or objective's name. |
+| `when` | Conditions that must all hold: `{ entity = "<id>", at = "<location id>" }` (the entity is in that location, carried or not), or `{ entity = "<id>", within = "<id>" }` (the entity is inside that location, character or container, at any depth). |
+| `judge` | A question for a judge model about what someone did: `"Did they spare an enemy they had beaten?"`. Use it for things code can't check. Needs `who`. |
+| `who` | Whose deeds count: a character id, or `"any"` (each character on their own; only with `judge`). |
+| `at` | With `judge`: only deeds at this location count. |
+| `effect` | `"end_scenario"`, `"set_prop"` or `"reward"`. Without it: `"reward"` if the watcher gives anything or has a judge, otherwise `"end_scenario"`. |
 | `set` | For `set_prop`: `{ entity = "<id>", key = "<prop>", value = <value> }`, set once when the conditions first hold. Without `value` the property is removed. For example, reveal a stowaway when someone enters the hold: `when = [{ entity = "captain", at = "hold" }]`, `set = { entity = "stowaway", key = "hidden", value = false }`. |
+| `xp` | XP for the earner (their `xp` prop). |
+| `sheet` | Text added to the earner's sheet: a new ability, a perk, a scar. The referee sees it from then on. |
+| `give` | An item id handed to the earner. |
+| `achievement` | `true` to list the description among the earner's `achievements`. |
+| `offer` | A quest id offered to the earner. |
+| `notify`, `message` | Characters told, wherever they are, and what they're told (by default, who did what). |
 
-A `set_prop` watcher fires once per run, and doesn't end anything.
+A reward fires once per character: who earned what is kept in their `earned`
+prop, so it survives restarts and branches. The earner is `who`, or the
+character a `when` condition is about. A `set_prop` watcher fires once per run,
+and doesn't end anything.
+
+Judging is batched: deeds by characters some judged watcher could apply to are
+collected and sent to the `judge` role (or the `summarize` or referee model)
+every few beats and when a run stops. Nothing is sent when no judged watcher
+applies.
+
+Characters are told what they earn as a voice from outside the story ("You
+earned 50 XP for: Spared a beaten enemy."), and see their quests and XP on
+every turn.
+
+## `[[quest]]`
+
+Objectives that are watchers, and a reward for completing them all.
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `title`, `description` | Required. |
+| `objectives` | Watcher ids. Each must fire for the quest's holder. |
+| `for` | Characters who have the quest from the start. A watcher's `offer` gives it to someone later. |
+| `xp`, `sheet`, `give` | The reward for completing it, as for watchers. |
+
+```toml
+[[watcher]]
+id = "mercy"
+description = "Spared a beaten enemy"
+who = "any"
+judge = "Did they spare an enemy they had beaten?"
+xp = 50
+achievement = true
+
+[[quest]]
+id = "road_warden"
+title = "Road Warden"
+description = "Keep the road safe, without needless blood."
+for = ["ivy"]
+objectives = ["mercy"]
+xp = 100
+sheet = "Road Warden: travellers on this road trust you."
+```
+
+A character's progress is ordinary state on them (`quests`, `xp`,
+`achievements`), visible in the inspector and editable there.
 
 ## `[[rulebook]]`
 

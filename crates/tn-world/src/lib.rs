@@ -52,6 +52,8 @@ pub struct WorldFile {
     pub watchers: Vec<WatcherDef>,
     #[serde(default)]
     pub rulebook: Vec<RulebookDef>,
+    #[serde(default, rename = "quest")]
+    pub quests: Vec<QuestDef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -366,13 +368,105 @@ pub struct WatcherDef {
     pub id: String,
     pub description: String,
     /// All must hold.
+    #[serde(default)]
     pub when: Vec<ConditionDef>,
-    /// `end_scenario`, or `set_prop` (with `set`).
-    #[serde(default = "default_effect")]
-    pub effect: String,
+    /// `end_scenario`, `set_prop` (with `set`) or `reward`. Without it: `reward`
+    /// when a reward is given, otherwise `end_scenario`.
+    #[serde(default)]
+    pub effect: Option<String>,
     /// For `set_prop`: the property to set once the conditions hold.
     #[serde(default)]
     pub set: Option<SetDef>,
+    /// Whose deeds count: a character id, or "any" (each character on their own).
+    #[serde(default)]
+    pub who: Option<String>,
+    /// A question for a judge model about what someone did ("Did they spare an
+    /// enemy they had beaten?"). Their actions are checked against it.
+    #[serde(default)]
+    pub judge: Option<String>,
+    /// Only deeds done at this location count.
+    #[serde(default)]
+    pub at: Option<String>,
+    /// Rewards for whoever earns it.
+    #[serde(default)]
+    pub xp: Option<i64>,
+    /// Text added to their sheet: a new ability, a perk, a scar.
+    #[serde(default)]
+    pub sheet: Option<String>,
+    /// An item id that is given to them.
+    #[serde(default)]
+    pub give: Option<String>,
+    /// Listed among their achievements, by its description.
+    #[serde(default)]
+    pub achievement: bool,
+    /// A quest id offered to them.
+    #[serde(default)]
+    pub offer: Option<String>,
+    /// Characters told when it fires, wherever they are.
+    #[serde(default)]
+    pub notify: Vec<String>,
+    /// What they are told; the description if not given.
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+impl WatcherDef {
+    /// Whether firing gives the earner something.
+    pub fn rewards(&self) -> bool {
+        self.xp.is_some()
+            || self.sheet.is_some()
+            || self.give.is_some()
+            || self.achievement
+            || self.offer.is_some()
+            || !self.notify.is_empty()
+    }
+
+    /// The effect, with its default.
+    pub fn effect(&self) -> &str {
+        match &self.effect {
+            Some(e) => e,
+            None if self.rewards() || self.judge.is_some() => "reward",
+            None => "end_scenario",
+        }
+    }
+}
+
+/// A quest (design §11.1): objectives that are watchers, and a reward for
+/// completing all of them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestDef {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    /// Characters who have the quest from the start. Others can be offered it
+    /// by a watcher's `offer`.
+    #[serde(default, rename = "for")]
+    pub holders: Vec<String>,
+    /// Watcher ids; each must fire for the quest holder.
+    pub objectives: Vec<String>,
+    #[serde(default)]
+    pub xp: Option<i64>,
+    #[serde(default)]
+    pub sheet: Option<String>,
+    #[serde(default)]
+    pub give: Option<String>,
+}
+
+impl QuestDef {
+    /// The quest as a character carries it in their `quests` prop.
+    pub fn entry(&self, watchers: &[WatcherDef]) -> Value {
+        json!({
+            "title": self.title,
+            "description": self.description,
+            "objectives": self.objectives.iter().map(|o| json!({
+                "id": o,
+                "text": watchers.iter().find(|w| &w.id == o).map(|w| w.description.as_str()).unwrap_or(o),
+                "done": false,
+            })).collect::<Vec<_>>(),
+            "complete": false,
+        })
+    }
 }
 
 /// A property a watcher sets: `{ entity = "stowaway", key = "hidden", value = false }`.
@@ -398,10 +492,6 @@ impl SetDef {
                 .unwrap_or(Value::Null),
         }
     }
-}
-
-fn default_effect() -> String {
-    "end_scenario".into()
 }
 
 fn to_json(t: &toml::Table) -> Props {
@@ -536,8 +626,66 @@ impl WorldFile {
                     }
                 }
             }
-            match (w.effect.as_str(), &w.set) {
-                ("end_scenario", None) => {}
+            let character = |id: &str| {
+                state
+                    .get(&id.into())
+                    .is_some_and(|e| e.kind == EntityKind::Character)
+            };
+            let bad = |what: String| Err(WorldError::Invalid(format!("watcher {}: {what}", w.id)));
+            if let Some(who) = &w.who
+                && who != "any"
+                && !character(who)
+            {
+                return bad(format!("who = {who:?} is not a character or \"any\""));
+            }
+            if w.judge.is_some() && w.who.is_none() {
+                return bad("a judged watcher needs who (a character id or \"any\")".into());
+            }
+            if w.judge.is_none() && w.when.is_empty() {
+                return bad("needs when conditions or a judge question".into());
+            }
+            if let Some(at) = &w.at
+                && state.get(&at.as_str().into()).is_none()
+            {
+                return bad(format!("unknown location {at}"));
+            }
+            if let Some(g) = &w.give
+                && state
+                    .get(&g.as_str().into())
+                    .is_none_or(|e| e.kind != EntityKind::Item)
+            {
+                return bad(format!("gives unknown item {g}"));
+            }
+            if let Some(q) = &w.offer
+                && !self.quests.iter().any(|x| &x.id == q)
+            {
+                return bad(format!("offers unknown quest {q}"));
+            }
+            for n in &w.notify {
+                if !character(n) {
+                    return bad(format!("notifies unknown character {n}"));
+                }
+            }
+            if w.judge.is_some() && !matches!(w.effect(), "reward" | "end_scenario") {
+                return bad("a judged watcher's effect is reward or end_scenario".into());
+            }
+            if w.effect() == "reward" {
+                // The earner: who, or a character the conditions are about.
+                let earner = w.who.clone().or_else(|| {
+                    w.when
+                        .iter()
+                        .map(|c| c.entity.clone())
+                        .find(|e| character(e))
+                });
+                if earner.is_none() {
+                    return bad("a reward needs who, or a condition about a character".into());
+                }
+                if w.who.as_deref() == Some("any") && w.judge.is_none() {
+                    return bad("who = \"any\" needs a judge question".into());
+                }
+            }
+            match (w.effect(), &w.set) {
+                ("end_scenario", None) | ("reward", None) => {}
                 ("set_prop", Some(set)) => {
                     if state.get(&set.entity.as_str().into()).is_none() {
                         return Err(WorldError::Invalid(format!(
@@ -564,6 +712,45 @@ impl WorldFile {
                         w.id
                     )));
                 }
+            }
+        }
+        let mut quests = BTreeSet::new();
+        for q in &self.quests {
+            if q.id.is_empty() || !quests.insert(q.id.as_str()) {
+                return Err(WorldError::Invalid(format!(
+                    "duplicate or empty quest id {:?}",
+                    q.id
+                )));
+            }
+            if q.objectives.is_empty() {
+                return Err(WorldError::Invalid(format!(
+                    "quest {} has no objectives",
+                    q.id
+                )));
+            }
+            for o in &q.objectives {
+                if !self.watchers.iter().any(|w| &w.id == o) {
+                    return Err(WorldError::Invalid(format!(
+                        "quest {} has unknown objective {o} (objectives are watcher ids)",
+                        q.id
+                    )));
+                }
+            }
+            for h in &q.holders {
+                if !self.characters.iter().any(|c| &c.id == h) {
+                    return Err(WorldError::Invalid(format!(
+                        "quest {} is for unknown character {h}",
+                        q.id
+                    )));
+                }
+            }
+            if let Some(g) = &q.give
+                && !self.items.iter().any(|i| &i.id == g)
+            {
+                return Err(WorldError::Invalid(format!(
+                    "quest {} gives unknown item {g}",
+                    q.id
+                )));
             }
         }
         let mut books = BTreeSet::new();
@@ -704,6 +891,15 @@ impl WorldFile {
             }
             if !c.knows.is_empty() {
                 props.insert("knows".into(), json!(c.knows));
+            }
+            let quests: serde_json::Map<String, Value> = self
+                .quests
+                .iter()
+                .filter(|q| q.holders.contains(&c.id))
+                .map(|q| (q.id.clone(), q.entry(&self.watchers)))
+                .collect();
+            if !quests.is_empty() {
+                props.insert("quests".into(), Value::Object(quests));
             }
             ops.push(StateOp::Create {
                 id: c.id.as_str().into(),
