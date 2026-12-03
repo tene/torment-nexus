@@ -29,6 +29,8 @@ paragraph.
 | `rules` | How the world works: genre, technology or magic, what ordinary people can and can't do. The referee rules by it and characters are told it. |
 | `tone` | The content profile: tone, and how explicit violence and other content may be. Used by the referee and the narrator. |
 | `improvise` | How freely the referee may bring unlisted objects into being when someone reaches for them: `"strict"` (never), `"mundane"` (everyday objects that plausibly belong, nothing valuable or important; the default), or `"free"` (anything plausible). |
+| `ruleset` | The mechanics the referee rules by: `"narrative"` (prose rulings, a d20 with bands when a roll is called for; the default), `"d20"` (d20 + modifier against a difficulty class), or `"pbta"` (2d6 + stat: 10+, 7-9, 6-). Anything more specific goes in `[[rulebook]]`. |
+| `dice` | When the referee rolls: `"never"`, `"discretion"` (when an outcome is genuinely uncertain; the default) or `"contested"` (every opposed or uncertain attempt). Rolls are recorded in the log, and the referee must honour them. |
 
 ## `[[region]]`
 
@@ -182,6 +184,36 @@ A condition that ends the scenario when it becomes true.
 | `set` | For `set_prop`: `{ entity = "<id>", key = "<prop>", value = <value> }`, set once when the conditions first hold. Without `value` the property is removed. For example, reveal a stowaway when someone enters the hold: `when = [{ entity = "captain", at = "hold" }]`, `set = { entity = "stowaway", key = "hidden", value = false }`. |
 
 A `set_prop` watcher fires once per run, and doesn't end anything.
+
+## `[[rulebook]]`
+
+Rules documents the referee follows: a magic system, a combat procedure,
+house rules. Markdown; split at headings and paragraphs into passages. The
+passages most relevant to each set of attempts are shown to the referee, and it
+can search for more. Ruling against the rules it is shown is a mistake.
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Unique id. |
+| `title` | Shown with every passage, e.g. "Metal magic". |
+| `text` | The rules, in Markdown. `##` headings name the passages under them. |
+
+```toml
+[[rulebook]]
+id = "metals"
+title = "Metal magic"
+text = """
+Some people can burn metals they have swallowed for power.
+
+## Iron
+Burning iron lets you pull on nearby metal toward your centre of mass.
+"""
+```
+
+When the referee settles a general question (can iron pull on metal inside
+someone's body?), it records a precedent. Later rulings are shown the most
+similar precedents and can search the rest, so the magic system stays
+consistent over a long story.
 
 ## A good scenario
 

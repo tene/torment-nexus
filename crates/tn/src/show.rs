@@ -161,6 +161,10 @@ pub fn event_line(ev: &Event, n: &Names, all: bool) -> Option<String> {
         EventKind::Memory { text, .. } if all => format!("  ({who} remembers: {text})"),
         EventKind::Intent(i) if all => format!("  ({who} intends to {})", intent_text(i, n)),
         EventKind::LoreFact(f) if all => format!("  [lore: {}]", f.text),
+        EventKind::DiceRoll { expr, reason, .. } if all => format!("  [roll: {reason}: {expr}]"),
+        EventKind::Ruling {
+            question, answer, ..
+        } if all => format!("  [ruling: {question} {answer}]"),
         EventKind::StateChange(ops) if all => format!("  [state: {} change(s)]", ops.len()),
         _ => return None,
     };

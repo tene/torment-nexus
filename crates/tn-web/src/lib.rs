@@ -300,6 +300,10 @@ fn event_text(ev: &Event, n: &Names) -> String {
         EventKind::Memory { text, .. } => esc(&format!("remembers: {text}")),
         EventKind::Intent(i) => esc(&format!("intends: {}", intent_text(i))),
         EventKind::LoreFact(f) => esc(&format!("Lore: {}", f.text)),
+        EventKind::DiceRoll { expr, reason, .. } => esc(&format!("Roll: {reason}: {expr}")),
+        EventKind::Ruling {
+            question, answer, ..
+        } => esc(&format!("Ruling: {question} {answer}")),
         EventKind::StateChange(ops) => {
             let lines: Vec<String> = ops
                 .iter()
@@ -319,7 +323,6 @@ fn event_text(ev: &Event, n: &Names) -> String {
             }
             other => serde_json::to_string(other).unwrap_or_default(),
         }),
-        other => esc(&serde_json::to_string(other).unwrap_or_default()),
     }
 }
 

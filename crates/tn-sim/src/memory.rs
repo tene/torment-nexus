@@ -238,6 +238,23 @@ impl EmbeddingCache for Store {
     }
 }
 
+/// No cache: embeddings are computed each time.
+pub struct NoCache;
+
+#[async_trait::async_trait]
+impl EmbeddingCache for NoCache {
+    async fn cached(
+        &self,
+        _model: &str,
+        _hashes: &[String],
+    ) -> Result<HashMap<String, Vec<f32>>, SimError> {
+        Ok(HashMap::new())
+    }
+    async fn put(&self, _model: &str, _items: &[(String, Vec<f32>)]) -> Result<(), SimError> {
+        Ok(())
+    }
+}
+
 /// The `k` candidates most similar to `query`, by embedding when a profile is
 /// given, otherwise by shared words. Results keep their original order.
 pub async fn recall(

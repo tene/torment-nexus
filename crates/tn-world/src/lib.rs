@@ -50,6 +50,8 @@ pub struct WorldFile {
     pub channels: Vec<ChannelDef>,
     #[serde(default, rename = "watcher")]
     pub watchers: Vec<WatcherDef>,
+    #[serde(default)]
+    pub rulebook: Vec<RulebookDef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -68,6 +70,120 @@ pub struct WorldMeta {
     /// Whether the referee may add objects the world file doesn't list.
     #[serde(default)]
     pub improvise: Improvise,
+    /// When the referee rolls dice.
+    #[serde(default)]
+    pub dice: DicePolicy,
+    /// The mechanics the referee rules by.
+    #[serde(default)]
+    pub ruleset: Ruleset,
+}
+
+/// When the referee rolls dice (design §8.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DicePolicy {
+    /// Never: every ruling is narrative.
+    Never,
+    /// When the referee judges an outcome uncertain.
+    #[default]
+    Discretion,
+    /// For every attempt that is opposed or uncertain.
+    Contested,
+}
+
+/// Built-in mechanics. Anything more specific goes in `[[rulebook]]` entries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ruleset {
+    /// Rulings in prose against the sheet and the situation.
+    #[default]
+    Narrative,
+    /// d20 + modifier against a difficulty class.
+    D20,
+    /// 2d6 + stat: 10+ full success, 7-9 success at a cost, 6- trouble.
+    Pbta,
+}
+
+impl Ruleset {
+    /// How the referee should use this ruleset, for its instructions.
+    pub fn summary(self) -> &'static str {
+        match self {
+            Ruleset::Narrative => {
+                "Narrative: rule in prose against the character's sheet and the situation. \
+                 When a roll is called for, roll 1d20: 1-5 fails, 6-10 succeeds at a cost, \
+                 11-19 succeeds, 20 succeeds remarkably. Adjust the bands for how hard the task is."
+            }
+            Ruleset::D20 => {
+                "d20: roll 1d20 plus a modifier from the sheet (+0 untrained, +2 trained, +4 expert, \
+                 +6 master) against a difficulty class: 5 easy, 10 moderate, 15 hard, 20 very hard, \
+                 25 nearly impossible. Meet or beat the DC to succeed. A natural 20 always succeeds \
+                 and a natural 1 always fails. Opposed actions: both sides roll, higher wins. \
+                 Advantage: 2d20kh1+mod; disadvantage: 2d20kl1+mod."
+            }
+            Ruleset::Pbta => {
+                "Powered by the Apocalypse: roll 2d6 plus the most relevant stat from the sheet \
+                 (-1 to +3). 10 or more: full success. 7-9: success with a cost, a hard choice or a \
+                 complication. 6 or less: things go wrong, and the world makes a move against the \
+                 character."
+            }
+        }
+    }
+}
+
+/// A rules document the referee can search (design §8.3): a magic system, a
+/// combat procedure, house rules. Markdown.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RulebookDef {
+    pub id: String,
+    pub title: String,
+    pub text: String,
+}
+
+/// Split rules documents into searchable passages of about `max` characters,
+/// breaking at headings and paragraphs. Each passage starts with its document's
+/// title and nearest heading.
+pub fn rule_chunks(docs: &[RulebookDef], max: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for d in docs {
+        let mut heading = String::new();
+        let mut cur = String::new();
+        let flush = |cur: &mut String, heading: &str, out: &mut Vec<String>| {
+            let body = cur.trim();
+            if !body.is_empty() {
+                let label = if heading.is_empty() {
+                    d.title.clone()
+                } else {
+                    format!("{} > {heading}", d.title)
+                };
+                out.push(format!("[{label}] {body}"));
+            }
+            cur.clear();
+        };
+        for para in d.text.split("\n\n") {
+            let para = para.trim();
+            if para.is_empty() {
+                continue;
+            }
+            if let Some(h) = para.strip_prefix('#') {
+                flush(&mut cur, &heading, &mut out);
+                let mut lines = h.trim_start_matches('#').trim().splitn(2, '\n');
+                heading = lines.next().unwrap_or("").trim().to_owned();
+                if let Some(rest) = lines.next() {
+                    cur.push_str(rest.trim());
+                    cur.push_str("\n\n");
+                }
+                continue;
+            }
+            if !cur.is_empty() && cur.len() + para.len() > max {
+                flush(&mut cur, &heading, &mut out);
+            }
+            cur.push_str(para);
+            cur.push_str("\n\n");
+        }
+        flush(&mut cur, &heading, &mut out);
+    }
+    out
 }
 
 /// How freely the referee may bring things into existence when a character
@@ -450,6 +566,15 @@ impl WorldFile {
                 }
             }
         }
+        let mut books = BTreeSet::new();
+        for b in &self.rulebook {
+            if b.id.is_empty() || !books.insert(b.id.as_str()) {
+                return Err(WorldError::Invalid(format!(
+                    "duplicate or empty rulebook id {:?}",
+                    b.id
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -652,6 +777,43 @@ mod tests {
     use super::*;
 
     const AMULET: &str = include_str!("../../../worlds/amulet.toml");
+
+    #[test]
+    fn rulebooks_parse_and_chunk() {
+        let wf = WorldFile::parse(
+            r##"
+[world]
+name = "Test"
+dice = "contested"
+ruleset = "pbta"
+
+[[rulebook]]
+id = "metals"
+title = "Metal magic"
+text = """
+Burning a metal grants a power.
+
+## Iron
+Pulls on nearby metal.
+
+## Steel
+Pushes on nearby metal.
+"""
+"##,
+        )
+        .unwrap();
+        assert_eq!(wf.world.dice, DicePolicy::Contested);
+        assert_eq!(wf.world.ruleset, Ruleset::Pbta);
+        let chunks = rule_chunks(&wf.rulebook, 800);
+        assert_eq!(
+            chunks,
+            [
+                "[Metal magic] Burning a metal grants a power.",
+                "[Metal magic > Iron] Pulls on nearby metal.",
+                "[Metal magic > Steel] Pushes on nearby metal.",
+            ]
+        );
+    }
 
     #[test]
     fn amulet_world_parses_and_validates() {
