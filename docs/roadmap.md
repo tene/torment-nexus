@@ -109,6 +109,13 @@ get stuck. Those numbers tune everything after.
 
 ## Phase 4: A growing world
 
+Done: coordinates (given or laid out from exits), regions with summaries,
+unexplored exits, the two-pass worldbuilder with a context bundle of regions,
+nearby places, nearby stubs and lore about the area, stub merging, links to
+nearby places, minds for the people it creates, and a schematic map view.
+Still to do: lore retrieval by embedding, region summaries updated from lore,
+the cartographer pass, and prefetching.
+
 - Coordinates, regions and region summaries (§9.1).
 - Stubs and on-demand location generation with the two-pass worldbuilder (§9.3).
 - Lore facts with retrieval (§9.4).

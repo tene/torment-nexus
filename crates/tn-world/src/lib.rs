@@ -18,6 +18,7 @@ use tn_core::{
 use tn_store::{Store, StoreError};
 
 pub mod generate;
+pub mod geo;
 
 #[derive(Debug, Error)]
 pub enum WorldError {
@@ -35,6 +36,8 @@ pub enum WorldError {
 #[serde(deny_unknown_fields)]
 pub struct WorldFile {
     pub world: WorldMeta,
+    #[serde(default, rename = "region")]
+    pub regions: Vec<RegionDef>,
     #[serde(default, rename = "location")]
     pub locations: Vec<LocationDef>,
     #[serde(default, rename = "exit")]
@@ -88,8 +91,31 @@ pub struct LocationDef {
     pub id: String,
     pub name: String,
     pub description: String,
+    /// The region it belongs to.
+    #[serde(default)]
+    pub region: Option<String>,
+    /// Metres east and north. Places without them are laid out from their exits.
+    #[serde(default)]
+    pub x: Option<f64>,
+    #[serde(default)]
+    pub y: Option<f64>,
     #[serde(default)]
     pub props: toml::Table,
+}
+
+/// An area places belong to (design §9.1): a village, a forest, a city ward.
+/// Its summary is what the worldbuilder reads before adding a place there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegionDef {
+    pub id: String,
+    pub name: String,
+    /// Geography, climate, people, what's there, the feel of the place.
+    #[serde(default)]
+    pub summary: String,
+    /// The larger region this one is part of.
+    #[serde(rename = "in", default)]
+    pub parent: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -97,7 +123,14 @@ pub struct LocationDef {
 pub struct ExitDef {
     pub id: String,
     pub from: String,
-    pub to: String,
+    /// Where it leads. Without it, the exit is unexplored: the place beyond is
+    /// generated when someone first goes through, guided by `hint`.
+    #[serde(default)]
+    pub to: Option<String>,
+    /// For an unexplored exit: what lies that way ("a muddy track toward the
+    /// hills").
+    #[serde(default)]
+    pub hint: Option<String>,
     /// What the exit is called from `from`: "the trapdoor", "a narrow path".
     pub name: String,
     /// Compass direction or "up"/"down", shown with the name.
@@ -286,11 +319,55 @@ impl WorldFile {
                 Ok(())
             }
         };
+        for r in &self.regions {
+            add(&r.id)?;
+        }
+        for r in &self.regions {
+            if let Some(p) = &r.parent
+                && !self.regions.iter().any(|o| &o.id == p)
+            {
+                return Err(WorldError::Invalid(format!(
+                    "region {} is in unknown region {p}",
+                    r.id
+                )));
+            }
+        }
         for l in &self.locations {
             add(&l.id)?;
+            if let Some(r) = &l.region
+                && !self.regions.iter().any(|o| &o.id == r)
+            {
+                return Err(WorldError::Invalid(format!(
+                    "location {} is in unknown region {r}",
+                    l.id
+                )));
+            }
+            if l.x.is_some() != l.y.is_some() {
+                return Err(WorldError::Invalid(format!(
+                    "location {} needs both x and y, or neither",
+                    l.id
+                )));
+            }
         }
         for e in &self.exits {
             add(&e.id)?;
+            match (&e.to, &e.hint) {
+                (Some(_), _) => {}
+                (None, Some(h)) if !h.trim().is_empty() => {
+                    if e.back.is_some() {
+                        return Err(WorldError::Invalid(format!(
+                            "exit {} is unexplored (no `to`), so it can't have `back` yet",
+                            e.id
+                        )));
+                    }
+                }
+                (None, _) => {
+                    return Err(WorldError::Invalid(format!(
+                        "exit {} needs `to`, or a `hint` if it is unexplored",
+                        e.id
+                    )));
+                }
+            }
             if e.back.is_some() {
                 add(&format!("{}_back", e.id))?;
             }
@@ -377,11 +454,68 @@ impl WorldFile {
     }
 
     /// The ops that create this world, in dependency order.
+    /// Every location's coordinates: as given, or laid out from the exits.
+    pub fn positions(&self) -> std::collections::BTreeMap<EntityId, (f64, f64)> {
+        let locations: Vec<(EntityId, Option<(f64, f64)>)> = self
+            .locations
+            .iter()
+            .map(|l| (l.id.as_str().into(), l.x.zip(l.y)))
+            .collect();
+        let exits: Vec<(EntityId, EntityId, Option<String>, i64)> = self
+            .exits
+            .iter()
+            .filter_map(|e| {
+                Some((
+                    e.from.as_str().into(),
+                    e.to.as_deref()?.into(),
+                    e.direction.clone(),
+                    e.travel_secs,
+                ))
+            })
+            .collect();
+        geo::layout(&locations, &exits)
+    }
+
     pub fn to_ops(&self) -> Vec<StateOp> {
         let mut ops = Vec::new();
+        // Parents first, so a region can sit inside one listed after it.
+        let mut placed: Vec<&str> = Vec::new();
+        while placed.len() < self.regions.len() {
+            let before = placed.len();
+            for r in &self.regions {
+                if placed.contains(&r.id.as_str())
+                    || r.parent.as_deref().is_some_and(|p| {
+                        !placed.contains(&p) && self.regions.iter().any(|o| o.id == p)
+                    })
+                {
+                    continue;
+                }
+                let mut props = tn_core::Props::new();
+                props.insert("summary".into(), json!(r.summary));
+                ops.push(StateOp::Create {
+                    id: r.id.as_str().into(),
+                    kind: EntityKind::Region,
+                    name: r.name.clone(),
+                    container: r.parent.as_deref().map(EntityId::from),
+                    props,
+                });
+                placed.push(&r.id);
+            }
+            if placed.len() == before {
+                break; // a cycle; validation reports the missing parent
+            }
+        }
+        let positions = self.positions();
         for l in &self.locations {
             let mut props = to_json(&l.props);
             props.insert("description".into(), json!(l.description));
+            if let Some((x, y)) = positions.get(&EntityId::from(l.id.as_str())) {
+                props.insert("x".into(), json!((x * 10.0).round() / 10.0));
+                props.insert("y".into(), json!((y * 10.0).round() / 10.0));
+            }
+            if let Some(r) = &l.region {
+                props.insert("region".into(), json!(r));
+            }
             ops.push(StateOp::Create {
                 id: l.id.as_str().into(),
                 kind: EntityKind::Location,
@@ -391,34 +525,45 @@ impl WorldFile {
             });
         }
         for e in &self.exits {
-            let mut exit = |id: String, from: &str, to: &str, name: &str, dir: &Option<String>| {
-                let mut props = to_json(&e.props);
-                props.insert("travel_secs".into(), json!(e.travel_secs));
-                if let Some(d) = dir {
-                    props.insert("direction".into(), json!(d));
-                }
-                if let Some(d) = &e.description {
-                    props.insert("description".into(), json!(d));
-                }
-                ops.push(StateOp::Create {
-                    id: id.as_str().into(),
-                    kind: EntityKind::Exit,
-                    name: name.to_owned(),
-                    container: None,
-                    props,
-                });
-                ops.push(StateOp::Link {
-                    exit: id.into(),
-                    from: from.into(),
-                    to: ExitTarget::Location { id: to.into() },
-                });
+            let mut exit =
+                |id: String, from: &str, to: ExitTarget, name: &str, dir: &Option<String>| {
+                    let mut props = to_json(&e.props);
+                    props.insert("travel_secs".into(), json!(e.travel_secs));
+                    if let Some(d) = dir {
+                        props.insert("direction".into(), json!(d));
+                    }
+                    if let Some(d) = &e.description {
+                        props.insert("description".into(), json!(d));
+                    }
+                    ops.push(StateOp::Create {
+                        id: id.as_str().into(),
+                        kind: EntityKind::Exit,
+                        name: name.to_owned(),
+                        container: None,
+                        props,
+                    });
+                    ops.push(StateOp::Link {
+                        exit: id.into(),
+                        from: from.into(),
+                        to,
+                    });
+                };
+            let target = match (&e.to, &e.hint) {
+                (Some(to), _) => ExitTarget::Location {
+                    id: to.as_str().into(),
+                },
+                (None, hint) => ExitTarget::Stub {
+                    hint: hint.clone().unwrap_or_default(),
+                },
             };
-            exit(e.id.clone(), &e.from, &e.to, &e.name, &e.direction);
-            if let Some(back) = &e.back {
+            exit(e.id.clone(), &e.from, target, &e.name, &e.direction);
+            if let (Some(back), Some(to)) = (&e.back, &e.to) {
                 exit(
                     format!("{}_back", e.id),
-                    &e.to,
-                    &e.from,
+                    to,
+                    ExitTarget::Location {
+                        id: e.from.as_str().into(),
+                    },
                     back,
                     &e.back_direction,
                 );

@@ -84,20 +84,68 @@ pub async fn launch(
         .world(world.to_string())
         .branch(branch.to_string())
         .run(run.clone());
-    let minds = llm_minds(&wf, &gateway, &ctx);
+    let mut minds = llm_minds(&wf, &gateway, &ctx);
+    let mind_for = mind_factory(&wf, &gateway, &ctx);
+    // People made while exploring, on an earlier run, need minds too.
+    let (_, state) = store.head_state(branch).await?;
+    for c in state.entities.values() {
+        if c.kind == EntityKind::Character
+            && !minds.contains_key(&c.id)
+            && wf.character(&c.id).is_none()
+            && c.prop_str("mind").is_some_and(|m| m != "none")
+        {
+            minds.insert(c.id.clone(), mind_for(c));
+        }
+    }
     let resolver = Resolver::new(
         gateway.clone(),
         wf.world.rules.clone(),
         wf.world.tone.clone(),
-        ctx,
+        ctx.clone(),
     )
     .with_improvise(wf.world.improvise);
+    let builder = crate::worldbuild::Worldbuilder::new(
+        gateway.clone(),
+        wf.world.rules.clone(),
+        wf.world.tone.clone(),
+        ctx,
+    );
     let config = EngineConfig {
         run_id: run,
         max_beats,
         ..Default::default()
     };
-    Engine::new(store, branch, wf, minds, resolver, config).await
+    Ok(Engine::new(store, branch, wf, minds, resolver, config)
+        .await?
+        .with_growth(Growth {
+            builder,
+            mind_for: Box::new(mind_for),
+        }))
+}
+
+/// Makes minds for people created mid-story: NPC minds unless their `mind`
+/// prop says "player".
+pub fn mind_factory(
+    world: &WorldFile,
+    gateway: &Arc<Gateway>,
+    ctx: &CallContext,
+) -> impl Fn(&tn_core::Entity) -> Arc<dyn Mind> + Send + Sync + 'static {
+    let (rules, tone) = (world.world.rules.clone(), world.world.tone.clone());
+    let gateway = gateway.clone();
+    let ctx = ctx.clone();
+    move |c: &tn_core::Entity| {
+        let mut config = if c.prop_str("mind") == Some("player") {
+            MindConfig::player(&rules, &tone)
+        } else {
+            MindConfig::npc(&rules, &tone)
+        };
+        config.embed_profile = gateway.profile_for_role("embedding").map(str::to_owned);
+        Arc::new(LlmMind::new(
+            gateway.clone(),
+            ctx.clone().actor(c.id.to_string()),
+            config,
+        )) as Arc<dyn Mind>
+    }
 }
 
 /// Build an LLM mind for every character whose world-file mind is not `none`.
@@ -140,6 +188,18 @@ pub struct Engine {
     waiting: BTreeMap<EntityId, tn_core::WaitUntil>,
     /// `set_prop` watchers that have fired in this run.
     fired: std::collections::BTreeSet<String>,
+    /// Builds unexplored places, and minds for the people in them.
+    growth: Option<Growth>,
+}
+
+/// Makes a mind for someone created mid-story.
+pub type MindFactory = Box<dyn Fn(&tn_core::Entity) -> Arc<dyn Mind> + Send + Sync>;
+
+/// What the engine needs to grow the world as characters explore.
+pub struct Growth {
+    pub builder: crate::worldbuild::Worldbuilder,
+    /// A mind for someone created mid-story, from their entity.
+    pub mind_for: MindFactory,
 }
 
 fn budget_reason(e: &SimError) -> Option<String> {
@@ -150,6 +210,12 @@ fn budget_reason(e: &SimError) -> Option<String> {
 }
 
 impl Engine {
+    /// Let characters explore unexplored exits, generating places as they go.
+    pub fn with_growth(mut self, growth: Growth) -> Self {
+        self.growth = Some(growth);
+        self
+    }
+
     /// Prepare to run `branch` from its head. The clock starts at the latest event's
     /// time, and every character with a mind is due immediately.
     pub async fn new(
@@ -191,6 +257,7 @@ impl Engine {
             events,
             fired: Default::default(),
             waiting: Default::default(),
+            growth: None,
         })
     }
 
@@ -420,7 +487,17 @@ impl Engine {
 
         // Travellers whose journey ends now arrive before deciding anything.
         for who in &due {
-            self.arrive(who).await?;
+            if let Err(e) = self.arrive(who).await {
+                if let Some(reason) = budget_reason(&e) {
+                    self.meta(MetaEvent::BudgetPause {
+                        scope: "llm".into(),
+                        reason: reason.clone(),
+                    })
+                    .await?;
+                    return Ok(Some(StopReason::Budget(reason)));
+                }
+                return Err(e);
+            }
         }
         let (_, state) = self.store.head_state(self.branch).await?;
 
@@ -520,9 +597,15 @@ impl Engine {
         else {
             return Ok(());
         };
-        let Some(tn_core::ExitTarget::Location { id: dest }) = exit.target.clone() else {
-            return Ok(());
+        let dest = match exit.target.clone() {
+            Some(tn_core::ExitTarget::Location { id }) => id,
+            Some(tn_core::ExitTarget::Stub { .. }) => match self.grow(&state, &exit).await? {
+                Some(id) => id,
+                None => return self.turn_back(who, &exit).await,
+            },
+            None => return Ok(()),
         };
+        let (_, state) = self.store.head_state(self.branch).await?;
         let from = exit
             .container
             .as_ref()
@@ -569,6 +652,157 @@ impl Engine {
             .at(dest)
             .by(who.clone()),
             perceptions,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Make the place an unexplored exit leads to. None if it can't be made.
+    async fn grow(
+        &mut self,
+        state: &WorldState,
+        exit: &tn_core::Entity,
+    ) -> Result<Option<EntityId>, SimError> {
+        let Some(growth) = &self.growth else {
+            return Ok(None);
+        };
+        let near = crate::worldbuild::nearby(state, exit);
+        let regions: Vec<EntityId> = exit
+            .container
+            .as_ref()
+            .and_then(|c| state.get(c))
+            .map(|o| {
+                tn_world::geo::regions(state, o)
+                    .into_iter()
+                    .map(|r| r.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let lore: Vec<String> = self
+            .store
+            .events(
+                self.branch,
+                &EventQuery {
+                    kind_tag: Some("lore_fact".into()),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                EventKind::LoreFact(f)
+                    if f.location.as_ref().is_some_and(|l| near.contains(l))
+                        || f.region.as_ref().is_some_and(|r| regions.contains(r)) =>
+                {
+                    Some(f.text)
+                }
+                _ => None,
+            })
+            .collect();
+        let lore = &lore[lore.len().saturating_sub(40)..];
+        let built = match growth.builder.build(state, &exit.id, lore).await? {
+            Ok(b) => b,
+            Err(problem) => {
+                tracing::warn!(exit = %exit.id, %problem, "could not build the place beyond");
+                return Ok(None);
+            }
+        };
+        let call = built.calls.last().copied();
+        self.write(
+            EventDraft::new(
+                self.now,
+                EventKind::StateChange(built.ops.clone()),
+                Visibility::System,
+            )
+            .at(built.location.clone())
+            .source(Source::Worldbuilder { call }),
+            vec![],
+        )
+        .await?;
+        let (_, after) = self.store.head_state(self.branch).await?;
+        let region = after
+            .get(&built.location)
+            .and_then(|l| l.prop_str("region"))
+            .map(EntityId::from);
+        for text in built.facts {
+            self.write(
+                EventDraft::new(
+                    self.now,
+                    EventKind::LoreFact(tn_core::LoreFact {
+                        text,
+                        subjects: vec![],
+                        location: Some(built.location.clone()),
+                        region: region.clone(),
+                        tags: vec!["worldbuilder".into()],
+                    }),
+                    Visibility::Referee,
+                )
+                .at(built.location.clone())
+                .source(Source::Worldbuilder { call }),
+                vec![],
+            )
+            .await?;
+        }
+        for p in &built.people {
+            if let Some(e) = after.get(p) {
+                let mind = (growth.mind_for)(e);
+                self.minds.insert(p.clone(), mind);
+                self.busy
+                    .insert(p.clone(), self.now + WorldDuration::secs(5));
+            }
+        }
+        tracing::info!(place = %built.location, "built a new place");
+        Ok(Some(built.location))
+    }
+
+    /// The way couldn't be made: the traveller ends up back where they started.
+    async fn turn_back(&mut self, who: &EntityId, exit: &tn_core::Entity) -> Result<(), SimError> {
+        let Some(origin) = exit.container.clone() else {
+            return Ok(());
+        };
+        self.write(
+            EventDraft::new(
+                self.now,
+                EventKind::StateChange(vec![tn_core::StateOp::MoveTo {
+                    entity: who.clone(),
+                    container: origin.clone(),
+                }]),
+                Visibility::System,
+            )
+            .at(origin.clone())
+            .by(who.clone()),
+            vec![],
+        )
+        .await?;
+        self.write(
+            EventDraft::new(
+                self.now,
+                EventKind::Outcome {
+                    summary: format!(
+                        "{} turns back from {}",
+                        self.store
+                            .head_state(self.branch)
+                            .await
+                            .map(|(_, s)| name_of(&s, who))
+                            .unwrap_or_else(|_| who.to_string()),
+                        exit.name
+                    ),
+                    public_text: String::new(),
+                    hidden_truth: None,
+                    duration: None,
+                },
+                Visibility::Perceivable,
+            )
+            .at(origin)
+            .by(who.clone()),
+            vec![PerceptionDraft::full(
+                who.clone(),
+                tn_core::Sense::Sight,
+                format!(
+                    "{} peters out before it leads anywhere, and you turn back.",
+                    exit.name
+                ),
+            )],
         )
         .await?;
         Ok(())

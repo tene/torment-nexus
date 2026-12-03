@@ -178,7 +178,8 @@ fn exit_label(state: &WorldState, exit: &Entity) -> String {
             .get(id)
             .map(|l| format!(", to {}", l.name))
             .unwrap_or_default(),
-        _ => String::new(),
+        Some(ExitTarget::Stub { .. }) => ", unexplored".into(),
+        None => String::new(),
     };
     format!("{}{dir}{dest} [{}]", exit.name, exit.id)
 }

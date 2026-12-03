@@ -562,7 +562,7 @@ async fn branch_log(
     let body = body.replacen(
         "</h1>",
         &format!(
-            "</h1>{controls}<p><a href='/b/{branch}/world'>Look around the world</a></p>\
+            "</h1>{controls}<p><a href='/b/{branch}/world'>Look around the world</a> · <a href='/b/{branch}/map'>Map</a></p>\
              <p>Read the story as: {}</p>",
             readers.join(" · ")
         ),

@@ -576,4 +576,20 @@ description = "An old keeper."
         let page = wait_for(&app, &cookie, &story, "The keeper smelled the storm.").await;
         assert!(!page.contains("Narrate</button>"));
     }
+
+    #[tokio::test]
+    async fn the_map_draws_places_ways_and_unexplored_ways() {
+        let store = Store::open_in_memory().await.unwrap();
+        let wf = tn_world::WorldFile::parse(include_str!("../../../worlds/frontier.toml")).unwrap();
+        let (_, b) = tn_world::import(&store, &wf).await.unwrap();
+        let app = router(store);
+        let (status, map) = get_text(&app, &format!("/b/{}/map", b.id)).await;
+        assert_eq!(status, StatusCode::OK, "{map}");
+        assert!(map.contains("<svg class=map"));
+        assert!(map.contains(&format!("/b/{}/at/", b.id)));
+        assert!(
+            map.contains("stroke-dasharray"),
+            "unexplored ways are dashed"
+        );
+    }
 }
