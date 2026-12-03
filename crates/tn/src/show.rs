@@ -100,7 +100,15 @@ fn intent_text(i: &Intent, n: &Names) -> String {
         ),
         Intent::Equip { item, slot } => format!("equip {item} ({slot})"),
         Intent::Unequip { item } => format!("unequip {item}"),
-        Intent::Wait { duration } => format!("wait {}s", duration.0 / 1000),
+        Intent::Wait { duration, until } => format!(
+            "wait {}s{}",
+            duration.0 / 1000,
+            if *until == tn_core::WaitUntil::Disturbed {
+                " unless disturbed"
+            } else {
+                ""
+            }
+        ),
         Intent::Message { channel, text } => format!("message {channel}: {text}"),
     }
 }

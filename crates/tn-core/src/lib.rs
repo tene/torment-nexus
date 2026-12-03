@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 pub use event::{
     Event, EventDraft, EventKind, Intent, LoreFact, MetaEvent, Source, Visibility, Volume,
+    WaitUntil,
 };
 pub use ids::{BranchId, EntityId, EventId, LlmCallId, WorldId};
 pub use perception::{Fidelity, Perception, PerceptionDraft, Sense};
