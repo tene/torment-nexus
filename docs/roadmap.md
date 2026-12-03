@@ -99,6 +99,15 @@ get stuck. Those numbers tune everything after.
 
 ## Phase 3: Branches and human levers
 
+Done: password-protected writes; forking from any event or event number (the
+event page's fork buttons, the branch controls, `tn fork`); edit-and-fork for
+speech, messages, thoughts and outcomes, recorded as a `HumanEdit`; the branch
+tree on the index and each branch's lineage and forks; renaming, pausing and
+resuming branches (`tn pause`); inject, whisper and add a goal from the log
+page, in place or on a new branch. Not yet: promote/demote and changing a
+character's model from the UI, possession (`HumanMind`), and manual mode with
+lookahead.
+
 - Password-protected write access; the UI stays read-only without it (§16.1).
 - Forking, edit-and-resume, inject (§4.4).
 - Branch tree view.
@@ -167,6 +176,10 @@ prefetching places near idle characters with spare budget.
 - Done: the director (`[world] director = off|light|medium|heavy`): inject,
   whisper, new characters, quests and goals, all logged as Meta events, with
   private notes between looks and rendered scenes as reader attention.
+- Done: in-world time travel (`[world.time_travel]`): travellers go back to
+  the start or their last save point instead of dying, make save points and
+  return to them on purpose, and keep memories of the abandoned timeline,
+  which stays paused; places explored there are kept.
 - Factions on a coarse clock with offscreen events (§12.1).
 - The director (§12.2).
 - Attention-weighted scheduling across several branches (§15.3).

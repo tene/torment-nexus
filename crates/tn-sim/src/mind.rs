@@ -419,6 +419,15 @@ pub fn intent_from_tool(name: &str, input: &Value) -> Result<Intent, String> {
                 .unwrap_or_default(),
             reasoning: arg(input, "reasoning").unwrap_or("").to_owned(),
         },
+        "save_point" => Intent::SavePoint {
+            label: arg(input, "label").unwrap_or("").to_owned(),
+        },
+        "return_to_save" => Intent::Return {
+            save: arg(input, "save")
+                .ok_or("return_to_save needs \"save\"")?
+                .trim_matches(|c| c == '[' || c == ']')
+                .to_owned(),
+        },
         other => return Err(format!("unknown tool {other}")),
     })
 }
@@ -757,6 +766,7 @@ impl Mind for LlmMind {
                 if let Some(xp) = me.props.get(crate::watchers::XP).and_then(Value::as_i64) {
                     out.push_str(&format!("\n\nExperience: {xp} XP."));
                 }
+                out.push_str(&crate::timetravel::describe(me));
                 out
             }
             None => String::new(),
@@ -788,6 +798,13 @@ impl Mind for LlmMind {
         }
         if !choices.is_empty() {
             req = req.tool(choose_tool());
+        }
+        for t in me
+            .as_ref()
+            .map(crate::timetravel::tools)
+            .unwrap_or_default()
+        {
+            req = req.tool(t);
         }
 
         let mut nudged = false;
@@ -878,6 +895,23 @@ impl Mind for LlmMind {
                                 Some(e) => crate::choices::validate(e, choice, &pick)?,
                                 None => return Err("you don't exist".into()),
                             };
+                        }
+                        if let Intent::Return { save } = &intent {
+                            let saves = me
+                                .as_ref()
+                                .map(crate::timetravel::saves)
+                                .unwrap_or_default();
+                            if !saves.iter().any(|s| &s.id == save) {
+                                let ids: Vec<&str> = saves.iter().map(|s| s.id.as_str()).collect();
+                                return Err(format!(
+                                    "There is no save point {save}. Yours: {}.",
+                                    if ids.is_empty() {
+                                        "none".to_owned()
+                                    } else {
+                                        ids.join(", ")
+                                    }
+                                ));
+                            }
                         }
                         Ok(intent)
                     }) {

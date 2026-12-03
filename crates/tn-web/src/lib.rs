@@ -22,6 +22,7 @@ use tn_core::{
 };
 use tn_store::{EventQuery, Store};
 
+mod branches;
 mod inspect;
 mod progress;
 mod runs;
@@ -41,6 +42,7 @@ pub fn app(app: App) -> Router {
         .merge(worlds::routes())
         .merge(runs::routes())
         .merge(inspect::routes())
+        .merge(branches::routes())
         .merge(progress::routes())
         .with_state(app)
 }
@@ -133,6 +135,14 @@ textarea.prose-in { font:15px/1.5 ui-serif, Georgia, serif; }
 label { display:block; font:600 14px system-ui, sans-serif; margin:14px 0 4px; }
 .runbox { display:flex; gap:12px; align-items:center; flex-wrap:wrap; padding:8px 12px; margin:0 0 12px; border:1px solid var(--line); border-radius:8px; background:var(--chip); font:14px system-ui, sans-serif; }
 .runbox form { margin:0; display:flex; gap:6px; align-items:center; }
+.branchbox { padding:8px 12px; margin:0 0 12px; border:1px solid var(--line); border-radius:8px; font:14px system-ui, sans-serif; }
+.branchbox details { margin-top:6px; }
+.branchbox summary { cursor:pointer; color:var(--accent); }
+.branchbox form { margin:8px 0; }
+.row { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+.row input[type=text] { flex:1; min-width:10em; width:auto; }
+label.inline { display:inline; font-weight:normal; margin:0; }
+.tree ul { margin:4px 0; padding-left:20px; }
 #working { display:none; font:14px system-ui, sans-serif; color:var(--muted); }
 @media (max-width: 640px) { .log td.t, .log td.k { display:none; } }
 "#;
@@ -153,17 +163,11 @@ async fn index(State(store): State<Store>) -> WebResult<Html<String>> {
         body.push_str("<p class=muted>No worlds yet. <a href='/new'>Generate one</a>, or import one with <code>tn import worlds/amulet.toml</code>.</p>");
     }
     for w in worlds {
-        body.push_str(&format!("<h2>{}</h2><ul>", esc(&w.name)));
-        for b in store.branches(w.id).await? {
-            let head = store.head_seq(b.id).await?;
-            body.push_str(&format!(
-                "<li><a href='/b/{}'>{}</a> <span class=muted>{head} events{}</span></li>",
-                b.id,
-                esc(&b.label),
-                if b.paused { ", paused" } else { "" }
-            ));
-        }
-        body.push_str("</ul>");
+        body.push_str(&format!(
+            "<h2>{}</h2><div class=tree>{}</div>",
+            esc(&w.name),
+            branches::tree(&store, w.id).await?
+        ));
     }
     Ok(page("Worlds", &body))
 }
@@ -378,8 +382,11 @@ fn is_story(ev: &Event) -> bool {
         EventKind::Meta(
             MetaEvent::ScenarioEnd { .. }
             | MetaEvent::BudgetPause { .. }
-            | MetaEvent::Whisper { .. },
+            | MetaEvent::Whisper { .. }
+            | MetaEvent::BranchCreated { .. }
+            | MetaEvent::HumanEdit { .. },
         ) => true,
+        EventKind::Meta(MetaEvent::Comment { text }) => text.starts_with("Time travel"),
         _ => false,
     }
 }
@@ -463,7 +470,11 @@ async fn branch_log(
         .map_err(|_| WebError("not a branch id".into()))?;
     let store = app.store.clone();
     let b = store.branch(branch).await?;
-    let controls = runs::panel(&app, &headers, &b).await?;
+    let controls = format!(
+        "{}{}",
+        branches::panel(&app, &headers, &b).await?,
+        runs::panel(&app, &headers, &b).await?
+    );
     let world = store
         .worlds()
         .await?
@@ -613,9 +624,11 @@ async fn stream(
 }
 
 async fn event_detail(
-    State(store): State<Store>,
+    State(app): State<App>,
+    headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> WebResult<Html<String>> {
+    let store = app.store.clone();
     let id: EventId = id.parse().map_err(|_| WebError("not an event id".into()))?;
     let ev = store
         .event(id)
@@ -663,6 +676,9 @@ async fn event_detail(
             ));
         }
         body.push_str("</tbody></table>");
+    }
+    if app.signed_in(&headers) {
+        body.push_str(&branches::event_controls(&ev));
     }
     body.push_str(&format!(
         "<h2>Raw</h2><pre>{}</pre>",

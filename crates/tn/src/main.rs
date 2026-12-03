@@ -76,6 +76,34 @@ enum Cmd {
     Import { file: PathBuf },
     /// List worlds and their branches.
     Worlds,
+    /// Fork a branch at an event, to rewind or try something else from there.
+    Fork {
+        /// World name or id.
+        #[arg(long)]
+        world: String,
+        /// Branch label or id (default: main).
+        #[arg(long)]
+        branch: Option<String>,
+        /// The last event (seq) the new branch shares; default the head.
+        #[arg(long)]
+        at: Option<u64>,
+        /// Label for the new branch.
+        #[arg(long)]
+        label: String,
+        /// Pause the branch forked from.
+        #[arg(long)]
+        pause: bool,
+    },
+    /// Pause or resume a branch.
+    Pause {
+        #[arg(long)]
+        world: String,
+        #[arg(long)]
+        branch: Option<String>,
+        /// Resume it instead.
+        #[arg(long)]
+        resume: bool,
+    },
     /// Run the simulation on a branch until the scenario ends or a limit is hit.
     Run {
         /// World name or id.
@@ -266,9 +294,42 @@ async fn main() -> Result<()> {
                 for b in store.branches(w.id).await? {
                     let head = store.head_seq(b.id).await?;
                     let paused = if b.paused { "  (paused)" } else { "" };
-                    println!("    {}  {:<12} {head} events{paused}", b.id, b.label);
+                    let from = match b.parent {
+                        Some(p) => format!("  (forked from {p} at #{})", b.fork_seq),
+                        None => String::new(),
+                    };
+                    println!("    {}  {:<12} {head} events{paused}{from}", b.id, b.label);
                 }
             }
+            Ok(())
+        }
+        Cmd::Fork {
+            world,
+            branch,
+            at,
+            label,
+            pause,
+        } => {
+            let (_, b) = show::find_branch(&store, &world, branch.as_deref()).await?;
+            let at = match at {
+                Some(a) => a,
+                None => store.head_seq(b.id).await?,
+            };
+            let new = store.fork(b.id, at, &label).await?;
+            if pause {
+                store.set_paused(b.id, true).await?;
+            }
+            println!("Forked {} at #{at}: {}  {}", b.label, new.id, new.label);
+            Ok(())
+        }
+        Cmd::Pause {
+            world,
+            branch,
+            resume,
+        } => {
+            let (_, b) = show::find_branch(&store, &world, branch.as_deref()).await?;
+            store.set_paused(b.id, !resume).await?;
+            println!("{} {}", b.label, if resume { "resumed" } else { "paused" });
             Ok(())
         }
         Cmd::Run {
@@ -317,7 +378,13 @@ async fn main() -> Result<()> {
                 }
             });
             let stop = engine.run().await;
+            let ended_on = engine.branch();
             drop(engine);
+            if ended_on != b.id {
+                eprintln!(
+                    "\nTime travel moved the story to branch {ended_on}; the branch it left is paused."
+                );
+            }
             let _ = printer.await;
             let spent = gw
                 .spent(&format!("run:{run}"), Period::Total)

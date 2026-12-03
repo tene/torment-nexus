@@ -14,6 +14,12 @@ wary and practical. Wolves and bad weather are real dangers.
 tone = "Grounded adventure with a sense of wonder and unease. Violence is brief and not dwelt on."
 improvise = "mundane"
 
+# Maren goes back to the start instead of dying, and can fix two moments to
+# return to. The country she has explored stays explored.
+[world.time_travel]
+who = ["maren"]
+saves = 2
+
 [[region]]
 id = "reach"
 name = "Lantern Reach"

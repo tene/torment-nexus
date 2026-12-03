@@ -37,6 +37,7 @@ paragraph.
 | `[[world.wiki]]` | Reference wikis the referee may consult: `id`, `name`, `api` (the MediaWiki `api.php` URL, https only) and optionally `about`. The referee gets `wiki_search` and `wiki_page`, limited to these sites; pages are cached in the database. See below. |
 | `faction_hours` | Hours of world time between faction turns (default 24). See `[[faction]]`. |
 | `director` | The story director's intensity: `"off"` (the default), `"light"` (a look every 8 world hours, at most one action), `"medium"` (every 3 hours, two) or `"heavy"` (every hour, three). See below. |
+| `[world.time_travel]` | Who goes back in time instead of dying, and who can make save points. See below. |
 | `catalogs` | Catalog files to load, relative to the world file: `["catalogs/powers.toml"]`. See `[[entry]]`. Only `tn import` reads files; the definition stored with the world includes their entries. |
 
 ```toml
@@ -62,6 +63,36 @@ door), a whisper to a character, a new character whose goals cut across
 others', a quest from the world file, or a new goal. It keeps private notes
 between looks. Everything it does is logged as a Meta event from the
 director, so you can tell what was planned from what emerged.
+
+### Time travel
+
+```toml
+[world.time_travel]
+on_death = "start"    # "start" (the default), "last_save" or "off"
+who = ["maren"]       # character ids; empty or left out means every character in the file
+saves = 2             # save points each traveller can hold (0: none)
+max_returns = 5       # optional: after this many returns, death is final
+keep_places = true    # keep places explored in the abandoned timeline (default true)
+keep_progress = false # keep XP, perks, skills, quests and sheet across a return
+```
+
+The referee marks a death by setting `dead = true` on the character. A
+character who dies and isn't a traveller stops acting (others see them as
+dead). A traveller goes back instead: to the start of the story (or the moment
+they entered it, if they were built), or with `on_death = "last_save"` to
+their latest save point. A traveller with `saves` gets two more tools:
+`save_point` fixes the current moment (when all are used, the oldest is
+forgotten) and `return_to_save` goes back to one on purpose.
+
+Going back forks the world at that moment and the run carries on in the new
+branch; the old one is paused, with a note pointing to where the story went,
+and is still there to read or fork. The traveller keeps their save points,
+their count of returns and memories of the abandoned timeline (they're told
+what happened, and their durable memories carry over); everyone else starts
+fresh. With `keep_places`, every place, region, way and resident the
+worldbuilder and cartographer made in the abandoned timeline is rebuilt in
+the new one, with its lore: those places were always there, just not yet
+visited.
 
 ## `[[region]]`
 

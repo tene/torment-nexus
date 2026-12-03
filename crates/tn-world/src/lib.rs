@@ -151,6 +151,71 @@ pub struct WorldMeta {
     /// model: "any use of magic; anything that grants lasting power".
     #[serde(default)]
     pub review: Option<String>,
+    /// Time travel (design §4.4): who returns to an earlier moment instead of
+    /// dying, and who can make save points and return to them.
+    #[serde(default)]
+    pub time_travel: Option<TimeTravel>,
+}
+
+/// `[world.time_travel]`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimeTravel {
+    /// Where a traveller who would die goes instead.
+    #[serde(default)]
+    pub on_death: OnDeath,
+    /// Character ids it applies to; empty means every character in the file.
+    #[serde(default)]
+    pub who: Vec<String>,
+    /// Save points each traveller can hold; 0 means they can't make any.
+    /// Saving when full replaces the oldest.
+    #[serde(default)]
+    pub saves: u32,
+    /// The most times one traveller may go back, by death or on purpose.
+    #[serde(default)]
+    pub max_returns: Option<u32>,
+    /// Keep the places explored in the abandoned timeline (default true).
+    #[serde(default = "yes")]
+    pub keep_places: bool,
+    /// Keep the traveller's XP, perks, skills and quests across a return.
+    #[serde(default)]
+    pub keep_progress: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for TimeTravel {
+    fn default() -> Self {
+        Self {
+            on_death: OnDeath::default(),
+            who: Vec::new(),
+            saves: 0,
+            max_returns: None,
+            keep_places: true,
+            keep_progress: false,
+        }
+    }
+}
+
+impl TimeTravel {
+    pub fn applies_to(&self, character: &str) -> bool {
+        self.who.is_empty() || self.who.iter().any(|w| w == character)
+    }
+}
+
+/// Where a time traveller goes instead of dying.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnDeath {
+    /// They die like anyone else.
+    Off,
+    /// Back to the start of the story (or when they entered it).
+    #[default]
+    Start,
+    /// Back to their latest save point, or the start if they have none.
+    LastSave,
 }
 
 /// Director intensity (design §12.2): how often the story-planning agent looks
@@ -875,6 +940,15 @@ impl WorldFile {
                 }
             }
         }
+        if let Some(t) = &self.world.time_travel {
+            for w in &t.who {
+                if !self.characters.iter().any(|c| &c.id == w) {
+                    return Err(WorldError::Invalid(format!(
+                        "time_travel names unknown character {w}"
+                    )));
+                }
+            }
+        }
         for c in &self.characters {
             for k in &c.knows {
                 if !self.characters.iter().any(|o| &o.id == k) {
@@ -1309,6 +1383,14 @@ impl WorldFile {
                 .collect();
             if !quests.is_empty() {
                 props.insert("quests".into(), Value::Object(quests));
+            }
+            if let Some(t) = &self.world.time_travel
+                && t.applies_to(&c.id)
+            {
+                props.insert(
+                    "time_travel".into(),
+                    json!({"saves": t.saves, "on_death": t.on_death}),
+                );
             }
             if let Some(b) = &c.build {
                 props.insert(
