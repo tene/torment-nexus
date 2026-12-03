@@ -6,7 +6,8 @@
 //! password. Without one configured, these pages say how to enable them and
 //! the rest of the UI stays read-only.
 
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 
 use axum::Router;
 use axum::extract::{FromRef, Path, State};
@@ -27,16 +28,29 @@ const COOKIE: &str = "tn_session";
 #[derive(Clone)]
 pub struct App {
     pub store: Store,
-    /// For world generation. Without one, drafts can still be written by hand.
-    pub gateway: Option<Arc<Gateway>>,
-    /// Required to change anything. Without one, the UI is read-only.
-    password: Option<String>,
+    /// Settings that the settings page can change while the server runs.
+    live: Arc<RwLock<Live>>,
     /// The session cookie value, fresh each time the server starts.
     session: String,
-    /// Spending cap for each generate, regenerate or revise.
-    pub generation_max_usd: f64,
     /// Simulations running in this server, by branch.
     pub(crate) runs: crate::runs::Runs,
+    /// The config file the settings page edits, if the server has one.
+    pub(crate) config_path: Option<PathBuf>,
+    /// The password came from `TN_WEB_PASSWORD`, so the file doesn't set it.
+    pub(crate) password_from_env: bool,
+}
+
+/// Settings that can change while the server runs.
+#[derive(Clone, Default)]
+pub(crate) struct Live {
+    /// For world generation and runs. Without one, drafts can still be written by hand.
+    pub gateway: Option<Arc<Gateway>>,
+    /// Why there is no gateway, if building it failed.
+    pub gateway_error: Option<String>,
+    /// Required to change anything. Without one, the UI is read-only.
+    pub password: Option<String>,
+    /// Spending cap for each generate, regenerate or revise.
+    pub generation_max_usd: f64,
     /// How stories are narrated from the story pages.
     pub story_style: tn_story::Style,
     /// Content guidance for narration, added to each world's own tone.
@@ -45,33 +59,68 @@ pub struct App {
 
 impl App {
     pub fn read_only(store: Store) -> Self {
-        Self {
-            store,
-            gateway: None,
-            password: None,
-            session: String::new(),
-            generation_max_usd: 2.0,
-            runs: Default::default(),
-            story_style: Default::default(),
-            story_content: String::new(),
-        }
+        Self::new(store, None, None)
     }
 
     pub fn new(store: Store, gateway: Option<Arc<Gateway>>, password: Option<String>) -> Self {
         Self {
             store,
-            gateway,
-            password: password.filter(|p| !p.is_empty()),
+            live: Arc::new(RwLock::new(Live {
+                gateway,
+                password: password.filter(|p| !p.is_empty()),
+                generation_max_usd: 2.0,
+                ..Default::default()
+            })),
             session: ulid::Ulid::new().to_string(),
-            generation_max_usd: 2.0,
             runs: Default::default(),
-            story_style: Default::default(),
-            story_content: String::new(),
+            config_path: None,
+            password_from_env: false,
         }
     }
 
+    /// Narration and generation settings from the config file.
+    pub fn with_settings(
+        self,
+        generation_max_usd: f64,
+        style: tn_story::Style,
+        content: String,
+    ) -> Self {
+        {
+            let mut l = self.live.write().unwrap();
+            l.generation_max_usd = generation_max_usd;
+            l.story_style = style;
+            l.story_content = content;
+        }
+        self
+    }
+
+    /// Let the settings page edit `path`, the file the server was started
+    /// with. `password_from_env`: the password came from the environment, so
+    /// the file's password is ignored.
+    pub fn with_config_file(mut self, path: PathBuf, password_from_env: bool) -> Self {
+        self.config_path = Some(path);
+        self.password_from_env = password_from_env;
+        self
+    }
+
+    pub(crate) fn live(&self) -> Live {
+        self.live.read().unwrap().clone()
+    }
+
+    pub(crate) fn set_live(&self, live: Live) {
+        *self.live.write().unwrap() = live;
+    }
+
+    pub fn gateway(&self) -> Option<Arc<Gateway>> {
+        self.live.read().unwrap().gateway.clone()
+    }
+
+    fn password(&self) -> Option<String> {
+        self.live.read().unwrap().password.clone()
+    }
+
     pub(crate) fn signed_in(&self, headers: &HeaderMap) -> bool {
-        self.password.is_some()
+        self.password().is_some()
             && headers
                 .get_all(header::COOKIE)
                 .iter()
@@ -86,7 +135,7 @@ impl App {
         if self.signed_in(headers) {
             return Ok(());
         }
-        if self.password.is_none() {
+        if self.password().is_none() {
             return Err((
                 StatusCode::FORBIDDEN,
                 page(
@@ -160,7 +209,7 @@ struct LoginForm {
 }
 
 async fn login(State(app): State<App>, Form(f): Form<LoginForm>) -> Response {
-    let ok = app.password.as_deref().is_some_and(|p| p == f.password);
+    let ok = app.password().is_some_and(|p| p == f.password);
     if !ok {
         return (
             StatusCode::UNAUTHORIZED,
@@ -201,7 +250,7 @@ async fn new_page(State(app): State<App>, headers: HeaderMap) -> Response {
     if let Err(r) = app.gate(&headers, "/new") {
         return r;
     }
-    let note = if app.gateway.is_some() {
+    let note = if app.gateway().is_some() {
         "Describe the world you want: the setting, who is in it, what they want, and what should make it interesting. \
          The model writes a world file you can review, edit and revise before importing."
     } else {
@@ -215,7 +264,8 @@ async fn new_page(State(app): State<App>, headers: HeaderMap) -> Response {
              <label for=d>Description</label>\
              <textarea class=prose-in id=d name=description rows=8 required placeholder='A lighthouse on a storm-bound island. \
              The keeper is hiding a shipwreck survivor; a customs officer arrives to search the island...'></textarea>\
-             <div class=actions><button class=primary>Generate</button></div></form>{WORKING}"
+             {}<div class=actions><button class=primary>Generate</button></div></form>{WORKING}",
+            model_select(&app)
         ),
     )
     .into_response()
@@ -224,6 +274,48 @@ async fn new_page(State(app): State<App>, headers: HeaderMap) -> Response {
 #[derive(Deserialize)]
 struct NewForm {
     description: String,
+    /// A model profile, or empty for the worldbuild role's.
+    #[serde(default)]
+    profile: String,
+}
+
+/// A dropdown of model profiles for generation, defaulting to the role's.
+pub(crate) fn model_select(app: &App) -> String {
+    let Some(gw) = app.gateway() else {
+        return String::new();
+    };
+    let default = ["worldbuild", "narrator", "ask", "player"]
+        .iter()
+        .find_map(|r| gw.profile_for_role(r))
+        .map(str::to_owned);
+    let mut opts = format!(
+        "<option value=''>Default{}</option>",
+        default
+            .as_ref()
+            .map(|d| format!(
+                " ({}: {})",
+                esc(d),
+                esc(&gw
+                    .profiles()
+                    .into_iter()
+                    .find(|(n, _)| n == d)
+                    .map(|(_, p)| p.model)
+                    .unwrap_or_default())
+            ))
+            .unwrap_or_default()
+    );
+    for (name, p) in gw.profiles() {
+        opts.push_str(&format!(
+            "<option value='{}'>{} ({} on {})</option>",
+            esc(&name),
+            esc(&name),
+            esc(&p.model),
+            esc(&p.backend)
+        ));
+    }
+    format!(
+        "<label for=profile>Model</label><select id=profile name=profile>{opts}</select>          <a class=muted href='/settings'>models and settings</a>"
+    )
 }
 
 async fn create(
@@ -235,8 +327,8 @@ async fn create(
         return Ok(r);
     }
     let draft = app.store.create_draft(f.description.trim()).await?;
-    if app.gateway.is_some() {
-        regenerate(&app, &draft, f.description.trim(), None, None).await?;
+    if app.gateway().is_some() {
+        regenerate(&app, &draft, f.description.trim(), None, None, &f.profile).await?;
     }
     Ok(Redirect::to(&format!("/draft/{}", draft.id)).into_response())
 }
@@ -249,19 +341,29 @@ async fn regenerate(
     description: &str,
     current: Option<&str>,
     instructions: Option<&str>,
+    profile: &str,
 ) -> WebResult<()> {
-    let Some(gw) = &app.gateway else {
+    let Some(gw) = app.gateway() else {
         return Err("No model is configured for world generation.".into());
     };
     let run = format!("worldgen:{}:{}", draft.id, ulid::Ulid::new());
     gw.add_cap(Cap {
         scope: format!("run:{run}"),
         period: Period::Total,
-        usd: app.generation_max_usd,
+        usd: app.live().generation_max_usd,
     })
     .map_err(|e| e.to_string())?;
     let ctx = CallContext::default().run(run);
-    match generate::generate(gw, &ctx, description, current, instructions).await {
+    match generate::generate(
+        &gw,
+        &ctx,
+        description,
+        current,
+        instructions,
+        Some(profile.trim()).filter(|p| !p.is_empty()),
+    )
+    .await
+    {
         Ok(g) => {
             app.store
                 .update_draft(&draft.id, description, &g.toml, g.problem.as_deref())
@@ -354,7 +456,7 @@ async fn draft_page(
             )
         })
         .unwrap_or_default();
-    let gen_note = if app.gateway.is_some() {
+    let gen_note = if app.gateway().is_some() {
         ""
     } else {
         "<p class=muted>No model is configured, so regenerating and revising are unavailable.</p>"
@@ -373,11 +475,12 @@ async fn draft_page(
          <label for=i>Revise with instructions</label>\
          <textarea class=prose-in id=i name=instructions rows=3 placeholder='Add a second island reachable at low tide. Make the officer an NPC.'></textarea>\
          <div class=actions><button name=action value=revise>Revise</button></div>\
-         </form>{gen_note}{WORKING}\
+         {models}</form>{gen_note}{WORKING}\
          <p class=muted>The format is described in <code>docs/world-format.md</code>.</p>",
         id = esc(&d.id),
         desc = esc(&d.description),
         toml = esc(&d.toml),
+        models = model_select(&app),
     );
     Ok(page("Draft world", &body).into_response())
 }
@@ -391,6 +494,8 @@ struct DraftForm {
     toml: String,
     #[serde(default)]
     instructions: String,
+    #[serde(default)]
+    profile: String,
 }
 
 async fn draft_action(
@@ -423,11 +528,19 @@ async fn draft_action(
             Ok(back)
         }
         "regenerate" => {
-            regenerate(&app, &d, description, None, None).await?;
+            regenerate(&app, &d, description, None, None, &f.profile).await?;
             Ok(back)
         }
         "revise" => {
-            regenerate(&app, &d, description, Some(&toml), Some(&f.instructions)).await?;
+            regenerate(
+                &app,
+                &d,
+                description,
+                Some(&toml),
+                Some(&f.instructions),
+                &f.profile,
+            )
+            .await?;
             Ok(back)
         }
         "import" => match check(&toml) {

@@ -2154,6 +2154,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tn-config",
  "tn-core",
  "tn-llm",
  "tn-sim",
@@ -2166,6 +2167,19 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ulid",
+]
+
+[[package]]
+name = "tn-config"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "tempfile",
+ "tn-llm",
+ "tn-story",
+ "toml",
+ "toml_edit",
 ]
 
 [[package]]
@@ -2255,6 +2269,8 @@ dependencies = [
  "futures",
  "serde",
  "serde_json",
+ "tempfile",
+ "tn-config",
  "tn-core",
  "tn-llm",
  "tn-sim",
@@ -2266,6 +2282,7 @@ dependencies = [
  "tower",
  "tracing",
  "ulid",
+ "wiremock",
 ]
 
 [[package]]

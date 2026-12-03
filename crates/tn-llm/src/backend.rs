@@ -72,6 +72,104 @@ pub fn build_backend(name: &str, cfg: &BackendConfig) -> Result<Arc<dyn LlmBacke
     })
 }
 
+/// The model ids a backend offers, from its models endpoint, sorted.
+pub async fn list_models(name: &str, cfg: &BackendConfig) -> Result<Vec<String>, LlmError> {
+    let key = cfg.api_key(name)?;
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| LlmError::Config(format!("HTTP client for {name}: {e}")))?;
+    let get = |url: String| async {
+        let mut req = http.get(url);
+        match cfg.kind {
+            BackendType::Anthropic => {
+                req = req.header("anthropic-version", crate::anthropic::API_VERSION);
+                if let Some(k) = &key {
+                    req = req.header("x-api-key", k);
+                }
+            }
+            BackendType::OpenaiCompatible => {
+                if let Some(k) = &key {
+                    req = req.bearer_auth(k);
+                }
+            }
+        }
+        let resp = req.send().await.map_err(|e| LlmError::Network {
+            backend: name.to_owned(),
+            message: e.to_string(),
+        })?;
+        let status = resp.status();
+        let text = resp.text().await.map_err(|e| LlmError::Network {
+            backend: name.to_owned(),
+            message: e.to_string(),
+        })?;
+        if !status.is_success() {
+            return Err(LlmError::Http {
+                backend: name.to_owned(),
+                status: status.as_u16(),
+                body: truncate(&text, 500),
+                retry_after: None,
+            });
+        }
+        serde_json::from_str::<Value>(&text).map_err(|e| LlmError::Decode {
+            backend: name.to_owned(),
+            message: format!("{e}: {}", truncate(&text, 300)),
+        })
+    };
+    let ids = |v: &Value| -> Vec<String> {
+        v.get("data")
+            .or_else(|| v.get("models"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|m| {
+                        m.get("id")
+                            .or_else(|| m.get("name"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut out = Vec::new();
+    match cfg.kind {
+        BackendType::Anthropic => {
+            let base = cfg
+                .base_url
+                .clone()
+                .unwrap_or_else(|| "https://api.anthropic.com".into());
+            let mut after: Option<String> = None;
+            // A few pages at most; there are not that many models.
+            for _ in 0..10 {
+                let url = match &after {
+                    Some(a) => join_url(&base, &format!("v1/models?limit=1000&after_id={a}")),
+                    None => join_url(&base, "v1/models?limit=1000"),
+                };
+                let page = get(url).await?;
+                out.extend(ids(&page));
+                match (
+                    page.get("has_more").and_then(Value::as_bool),
+                    page.get("last_id").and_then(Value::as_str),
+                ) {
+                    (Some(true), Some(last)) => after = Some(last.to_owned()),
+                    _ => break,
+                }
+            }
+        }
+        BackendType::OpenaiCompatible => {
+            let base = cfg
+                .base_url
+                .clone()
+                .ok_or_else(|| LlmError::Config(format!("backend {name} needs base_url")))?;
+            out = ids(&get(join_url(&base, "models")).await?);
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
 /// Send a JSON POST and return the parsed JSON body, mapping failures to `LlmError`.
 pub(crate) async fn post_json(
     backend: &str,

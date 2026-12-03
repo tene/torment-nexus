@@ -60,7 +60,7 @@ pub(crate) async fn panel(app: &App, headers: &HeaderMap, b: &Branch) -> WebResu
     }
     let last = app.runs.lock().unwrap().get(&b.id).cloned();
     let spent = |r: &Run| {
-        app.gateway
+        app.gateway()
             .as_ref()
             .and_then(|g| g.spent(&format!("run:{}", r.run_id), Period::Total).ok())
             .unwrap_or(0.0)
@@ -86,7 +86,7 @@ pub(crate) async fn panel(app: &App, headers: &HeaderMap, b: &Branch) -> WebResu
     let id = b.id;
     let buttons = if last.as_ref().is_some_and(|r| r.ended.is_none()) {
         format!("<form method=post action='/b/{id}/pause'><button>Pause</button></form>")
-    } else if app.gateway.is_none() {
+    } else if app.gateway().is_none() {
         "<span class=muted>No model is configured, so runs can't start here.</span>".into()
     } else if b.paused {
         "<span class=muted>This branch is paused; resume it under branch controls to run it.</span>"
@@ -127,7 +127,7 @@ async fn start(
     if running(&app, id).is_some() {
         return Ok(back);
     }
-    let Some(gw) = app.gateway.clone() else {
+    let Some(gw) = app.gateway() else {
         return Err("No model is configured.".into());
     };
     let max_usd: f64 = f

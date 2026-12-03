@@ -887,4 +887,129 @@ description = "An old keeper."
         let (_, log) = get_text(&app, &format!("/b/{calm}")).await;
         assert!(log.contains("Forked from") && log.contains("Main line"));
     }
+
+    #[tokio::test]
+    async fn settings_edit_the_config_and_apply_it_live() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "qwen3:8b"}, {"id": "llama3.1"}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_partial_json(serde_json::json!({"model": "qwen3:8b"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "qwen3:8b",
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant",
+                    "content": format!("```toml\n{ISLAND}```")}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 10}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("torment.toml");
+        std::fs::write(
+            &file,
+            "# My settings\ndatabase = \"x.db\"\n\n[backends.old]\ntype = \"openai_compatible\"\nbase_url = \"http://unused/v1\"\n\n\
+             [models.small]\nbackend = \"old\"\nmodel = \"tiny\"\n\n[roles]\nworldbuild = \"small\"\n",
+        )
+        .unwrap();
+        let store = Store::open_in_memory().await.unwrap();
+        let app = app(App::new(store.clone(), None, Some("sesame".into()))
+            .with_config_file(file.clone(), false));
+        let cookie = signed_in(&app).await;
+        let get = |uri: &str| {
+            Request::get(uri)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let (status, _, page) = send(&app, get("/settings")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            page.contains("name='role.worldbuild'") && page.contains("<b>small</b>"),
+            "{page}"
+        );
+
+        // Add a backend, see what it offers, make a profile on it and use it.
+        let local = format!("{}/v1", server.uri());
+        let body = format!(
+            "op=backend&name=local&kind=openai_compatible&base_url={}&api_key_env=&max_concurrency=2",
+            enc(&local)
+        );
+        let (_, h, _) = send(&app, form("/settings", &cookie, &body)).await;
+        assert!(
+            h[header::LOCATION]
+                .to_str()
+                .unwrap()
+                .starts_with("/settings?saved=")
+        );
+        let (_, _, listed) = send(&app, get("/settings/models?backend=local")).await;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&listed).unwrap()["models"],
+            serde_json::json!(["llama3.1", "qwen3:8b"])
+        );
+        send(
+            &app,
+            form(
+                "/settings",
+                &cookie,
+                "op=profile&name=qwen&backend=local&model=qwen3%3A8b&input=&output=&cache_read=&max_output_tokens=4000&effort=",
+            ),
+        )
+        .await;
+        send(
+            &app,
+            form(
+                "/settings",
+                &cookie,
+                "op=roles&role.worldbuild=qwen&role.player=",
+            ),
+        )
+        .await;
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.starts_with("# My settings"), "comments kept: {text}");
+        assert!(text.contains("worldbuild = \"qwen\""), "{text}");
+
+        // A change that wouldn't load is refused and the file stays as it was.
+        let (_, _, page) = send(&app, form("/settings", &cookie, "op=profile&delete=qwen")).await;
+        assert!(
+            page.contains("Not saved") && page.contains("unknown model profile qwen"),
+            "{page}"
+        );
+        let (_, _, page) = send(&app, form("/settings", &cookie, "op=raw&text=%5Broles")).await;
+        assert!(page.contains("Not saved"), "{page}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+
+        // Without a restart, the new world page offers the models, and
+        // generation uses the one picked.
+        let (_, _, page) = send(&app, get("/new")).await;
+        assert!(
+            page.contains("Default (qwen: qwen3:8b)") && page.contains("tiny on old"),
+            "{page}"
+        );
+        let (_, h, _) = send(
+            &app,
+            form("/new", &cookie, "description=An+island&profile=qwen"),
+        )
+        .await;
+        let draft = h[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .trim_start_matches("/draft/")
+            .to_owned();
+        let d = store.draft(&draft).await.unwrap().unwrap();
+        assert!(
+            d.toml.contains("Storm Island") && d.problem.is_none(),
+            "{:?}",
+            d.problem
+        );
+    }
 }

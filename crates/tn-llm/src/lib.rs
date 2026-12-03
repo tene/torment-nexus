@@ -15,7 +15,7 @@ pub mod mock;
 pub mod openai;
 pub mod types;
 
-pub use backend::LlmBackend;
+pub use backend::{LlmBackend, list_models};
 pub use budget::{CallContext, SpendRecord};
 pub use config::{
     BackendConfig, BackendType, BudgetConfig, Cap, LlmConfig, ModelProfile, Period, Price,

@@ -48,8 +48,15 @@ world**, and describe the setting, the people and what they want. The
 `worldbuild` model writes a world file and fixes it until it loads. You can then
 edit it by hand, regenerate it, or revise it with instructions ("add a second
 island", "make the officer an NPC"), and import it. Each generation is capped at
-`[web] generation_max_usd` ($2 by default). The format is documented in
-[docs/world-format.md](docs/world-format.md).
+`[web] generation_max_usd` ($2 by default). The New world and draft pages have
+a **Model** dropdown to generate with any configured profile instead. The format
+is documented in [docs/world-format.md](docs/world-format.md).
+
+**Settings** edits `torment.toml` from the browser: which profile each role
+uses, model profiles (the model field lists what the backend's models endpoint
+offers, searchable as you type), backends, the budget, or the whole file. Edits
+keep the file's comments, are checked before they're written, and apply at
+once, with no restart or new sign-in; runs already going keep their models.
 
 Signed in, a world's log page can also start a run (with its own spending cap
 and an optional beat limit) and pause it between beats. **Look around the
