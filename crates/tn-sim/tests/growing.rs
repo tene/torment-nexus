@@ -139,6 +139,7 @@ async fn engine(
                 volume: Default::default(),
             }])) as Arc<dyn Mind>
         }),
+        cartographer: None,
     })
 }
 

@@ -615,7 +615,7 @@ fn ways_out(state: &WorldState, exit: &Entity, plan: &Plan) -> Vec<String> {
     out
 }
 
-fn opposite(direction: Option<&str>) -> Option<String> {
+pub(crate) fn opposite(direction: Option<&str>) -> Option<String> {
     let d = direction?.trim().to_lowercase();
     Some(
         match d.as_str() {

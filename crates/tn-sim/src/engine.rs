@@ -108,6 +108,12 @@ pub async fn launch(
         gateway.clone(),
         wf.world.rules.clone(),
         wf.world.tone.clone(),
+        ctx.clone(),
+    );
+    let cartographer = crate::cartographer::Cartographer::new(
+        gateway.clone(),
+        wf.world.rules.clone(),
+        wf.world.tone.clone(),
         ctx,
     );
     let config = EngineConfig {
@@ -120,6 +126,7 @@ pub async fn launch(
         .with_growth(Growth {
             builder,
             mind_for: Box::new(mind_for),
+            cartographer: Some(cartographer),
         }))
 }
 
@@ -190,6 +197,8 @@ pub struct Engine {
     fired: std::collections::BTreeSet<String>,
     /// Builds unexplored places, and minds for the people in them.
     growth: Option<Growth>,
+    /// Places built so far this run, for spacing cartographer surveys.
+    grown: u32,
 }
 
 /// Makes a mind for someone created mid-story.
@@ -200,6 +209,8 @@ pub struct Growth {
     pub builder: crate::worldbuild::Worldbuilder,
     /// A mind for someone created mid-story, from their entity.
     pub mind_for: MindFactory,
+    /// Links nearby places every few places built, if set.
+    pub cartographer: Option<crate::cartographer::Cartographer>,
 }
 
 fn budget_reason(e: &SimError) -> Option<String> {
@@ -258,6 +269,7 @@ impl Engine {
             fired: Default::default(),
             waiting: Default::default(),
             growth: None,
+            grown: 0,
         })
     }
 
@@ -751,8 +763,156 @@ impl Engine {
                     .insert(p.clone(), self.now + WorldDuration::secs(5));
             }
         }
+        // Ways that now lead here from places that already existed.
+        let created: Vec<&EntityId> = built
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                tn_core::StateOp::Create {
+                    id,
+                    kind: EntityKind::Exit,
+                    ..
+                } => Some(id),
+                _ => None,
+            })
+            .collect();
+        let ways: Vec<(EntityId, Option<String>)> = built
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                tn_core::StateOp::Link { exit, from, .. }
+                    if created.contains(&exit) && state.get(from).is_some() =>
+                {
+                    Some((exit.clone(), None))
+                }
+                _ => None,
+            })
+            .collect();
+        self.announce(&after, &ways, Source::Worldbuilder { call })
+            .await?;
         tracing::info!(place = %built.location, "built a new place");
+        self.grown += 1;
+        let every = self
+            .growth
+            .as_ref()
+            .and_then(|g| g.cartographer.as_ref())
+            .map(|c| c.every);
+        if every.is_some_and(|n| self.grown.is_multiple_of(n)) {
+            self.survey().await?;
+        }
         Ok(Some(built.location))
+    }
+
+    /// Run the cartographer: link nearby places with no short way between
+    /// them. Returns how many ways were added (each direction counts).
+    pub async fn survey(&mut self) -> Result<usize, SimError> {
+        let Some(carto) = self.growth.as_ref().and_then(|g| g.cartographer.as_ref()) else {
+            return Ok(0);
+        };
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let survey = match carto.survey(&state).await? {
+            None => return Ok(0),
+            Some(Ok(s)) => s,
+            Some(Err(problem)) => {
+                tracing::warn!(%problem, "the cartographer's answer didn't fit");
+                return Ok(0);
+            }
+        };
+        let call = survey.calls.last().copied();
+        let source = Source::Worldbuilder { call };
+        self.write(
+            EventDraft::new(
+                self.now,
+                EventKind::StateChange(survey.ops.clone()),
+                Visibility::System,
+            )
+            .source(source.clone()),
+            vec![],
+        )
+        .await?;
+        let (_, after) = self.store.head_state(self.branch).await?;
+        for (place, text) in &survey.facts {
+            let region = after
+                .get(place)
+                .and_then(|l| l.prop_str("region"))
+                .map(EntityId::from);
+            self.write(
+                EventDraft::new(
+                    self.now,
+                    EventKind::LoreFact(tn_core::LoreFact {
+                        text: text.clone(),
+                        subjects: vec![],
+                        location: Some(place.clone()),
+                        region,
+                        tags: vec!["cartographer".into()],
+                    }),
+                    Visibility::Referee,
+                )
+                .at(place.clone())
+                .source(source.clone()),
+                vec![],
+            )
+            .await?;
+        }
+        let ways: Vec<(EntityId, Option<String>)> = survey
+            .ways
+            .iter()
+            .map(|w| (w.exit.clone(), w.notice.clone()))
+            .collect();
+        self.announce(&after, &ways, source).await?;
+        tracing::info!(ways = ways.len(), "the cartographer linked places");
+        Ok(ways.len())
+    }
+
+    /// Tell people standing where a new way appeared that they notice it.
+    async fn announce(
+        &mut self,
+        state: &WorldState,
+        ways: &[(EntityId, Option<String>)],
+        source: Source,
+    ) -> Result<(), SimError> {
+        for (exit, notice) in ways {
+            let Some(e) = state.get(exit) else {
+                continue;
+            };
+            let Some(place) = e.container.clone() else {
+                continue;
+            };
+            let label = crate::describe::exit_label(state, e);
+            let text = match notice {
+                Some(n) => format!("{} ({label})", n.trim()),
+                None => format!("You notice a way you hadn't noticed before: {label}."),
+            };
+            let perceptions: Vec<PerceptionDraft> = state
+                .contents(&place)
+                .filter(|c| c.kind == EntityKind::Character)
+                .map(|c| PerceptionDraft::full(c.id.clone(), tn_core::Sense::Sight, text.clone()))
+                .collect();
+            if perceptions.is_empty() {
+                continue;
+            }
+            self.wake(&perceptions, &[], state);
+            self.write(
+                EventDraft::new(
+                    self.now,
+                    EventKind::Outcome {
+                        summary: format!(
+                            "A new way appears at {}: {label}",
+                            name_of(state, &place)
+                        ),
+                        public_text: String::new(),
+                        hidden_truth: None,
+                        duration: None,
+                    },
+                    Visibility::Perceivable,
+                )
+                .at(place)
+                .source(source.clone()),
+                perceptions,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// The way couldn't be made: the traveller ends up back where they started.
