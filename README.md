@@ -59,6 +59,13 @@ describe, move and delete things and set their properties. Each edit is a
 logged event from a human. A character's story page can narrate their next
 unrendered scenes, under a cap you set.
 
+Worlds can grow as characters explore them. An exit with a `hint` and no `to`
+is unexplored: the first time someone goes through, the worldbuilder makes the
+place beyond to fit its region, its neighbours and what's already known, with
+its own people and further unexplored ways. [worlds/frontier.toml](worlds/frontier.toml)
+is a small settlement surrounded by unexplored country to try it with, and
+each branch has a **Map**.
+
 `tn run` and `tn story --render` require `--max-usd`. Narration style (person, tense,
 interiority, a style guide) and your own content profile live under `[story]` in
 `torment.toml`; the world's `tone` is its content profile.

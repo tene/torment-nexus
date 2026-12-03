@@ -1,0 +1,189 @@
+# A small frontier settlement with unexplored country all around it. Most of
+# this world doesn't exist yet: the ways marked with a `hint` instead of `to`
+# lead somewhere that is made when someone first goes through.
+
+[world]
+name = "Lantern Reach"
+start_secs = 28800
+rules = """
+Low fantasy on a cold northern frontier. No reliable magic, though people
+believe in omens and old spirits. Travel is on foot; the country is moor,
+pine forest, bog and old ruins from a forgotten kingdom. Settlers are few,
+wary and practical. Wolves and bad weather are real dangers.
+"""
+tone = "Grounded adventure with a sense of wonder and unease. Violence is brief and not dwelt on."
+improvise = "mundane"
+
+[[region]]
+id = "reach"
+name = "Lantern Reach"
+summary = """
+A wind-scoured frontier of heather moor, black pine forest and peat bog
+between the grey sea to the west and the Spine mountains to the east. Ruins
+of a forgotten kingdom, the Lanthorn Kings, stand on many hilltops: towers
+that once held great beacon fires. Settlers came twenty years ago to cut peat
+and timber.
+"""
+
+[[region]]
+id = "stead"
+name = "Cold Harbour Stead"
+in = "reach"
+summary = """
+The only settlement in the Reach: a stockaded hamlet of a dozen turf-roofed
+houses around a muddy common, a trading post, and a jetty on a sheltered
+inlet. About forty people, mostly peat cutters and fisherfolk.
+"""
+
+[[location]]
+id = "common"
+name = "The Common"
+region = "stead"
+x = 0
+y = 0
+description = """
+A muddy common inside the stockade, ringed by turf-roofed houses with peat
+smoke curling from their roofs. The trading post stands to the east, the
+jetty lies down a slope to the west, and the stockade's north gate opens on
+the moor. A worn boundary stone carved with a lantern stands in the middle.
+"""
+
+[[location]]
+id = "post"
+name = "Hale's Trading Post"
+region = "stead"
+description = """
+A long log building smelling of tar, wool and smoked fish. Shelves of rope,
+lamp oil and salt line the walls behind a scarred counter, and a big map of
+the Reach, mostly blank, is pinned above the stove. The door opens west onto
+the common.
+"""
+
+[[location]]
+id = "jetty"
+name = "The Jetty"
+region = "stead"
+description = """
+A tarred wooden jetty on a grey inlet, with two fishing boats pulled up on
+the shingle and nets drying on poles. The common is up the slope to the
+east. A narrow shore path runs south along the water.
+"""
+
+[[exit]]
+id = "post_door"
+from = "common"
+to = "post"
+name = "the trading post door"
+direction = "east"
+travel_secs = 15
+back = "the door to the common"
+back_direction = "west"
+
+[[exit]]
+id = "jetty_slope"
+from = "common"
+to = "jetty"
+name = "the slope down to the jetty"
+direction = "west"
+travel_secs = 60
+back = "the slope up to the common"
+back_direction = "east"
+
+[[exit]]
+id = "north_gate"
+from = "common"
+name = "the north gate"
+direction = "north"
+hint = "the moor road north toward a ruined beacon tower on a far hill"
+travel_secs = 900
+
+[[exit]]
+id = "pine_track"
+from = "common"
+name = "a timber track"
+direction = "northeast"
+hint = "a rutted track into the black pine forest where the woodcutters work"
+travel_secs = 600
+
+[[exit]]
+id = "shore_path"
+from = "jetty"
+name = "the shore path"
+direction = "south"
+hint = "a path along the shingle toward sea caves and a wrecked ship"
+travel_secs = 1200
+
+[[character]]
+id = "maren"
+name = "Maren Holt"
+in = "common"
+knows = ["tobias", "edda"]
+looks = "a wiry woman in a salt-stained oilskin coat"
+description = "A wiry woman in a salt-stained oilskin coat, a coil of rope over one shoulder and a surveyor's notebook in her pocket."
+sheet = """
+Surveyor sent by the settlement council to map the Reach. Patient, careful,
+good with a compass and a pencil, a fair climber. Not a fighter: she carries
+only a knife and a walking staff. Curious about the Lanthorn Kings and keeps
+notes on every ruin she hears of.
+"""
+goals = """
+You want to fill in the blank map at the trading post: find out what lies
+north, east and south, and reach the beacon tower on the far hill. You also
+want to learn why the Lanthorn Kings built their towers.
+"""
+
+[[character]]
+id = "tobias"
+name = "Tobias Fenn"
+in = "common"
+knows = ["maren", "edda"]
+looks = "a broad young man with a hunting bow"
+description = "A broad young man with a hunting bow and a wolfskin hood, restless and quick to grin."
+sheet = """
+Hunter and trapper, born in the stead. Strong, a good shot, knows the near
+moor and the forest edge but has never gone far beyond. Brave to the point of
+rash. Carries a bow, a dozen arrows, a skinning knife and a flint.
+"""
+goals = """
+You want to find out what has been killing the stead's sheep at night (you
+think it's a great wolf and want its pelt), and to prove yourself by going
+farther than anyone from the stead has gone.
+"""
+
+[[character]]
+id = "edda"
+name = "Edda Hale"
+in = "post"
+knows = ["maren", "tobias"]
+mind = "npc"
+looks = "a grey-haired woman behind the counter"
+description = "A grey-haired woman behind the counter, sleeves rolled up, sharp eyes missing nothing."
+sheet = """
+Keeps the trading post. Shrewd, kind under the gruffness, and the stead's
+memory: she has heard every traveller's tale for twenty years. Trades
+supplies for news, maps and curiosities.
+"""
+goals = """
+You want news of the country beyond the stead, and anything from the old
+ruins to sell to the southern traders. You worry about the sheep killings.
+"""
+
+[[item]]
+id = "blank_map"
+name = "a big map of the Reach"
+description = "Mostly blank parchment, with the stead, the inlet and the Spine sketched in. Someone has drawn a lantern on a hill to the north and written 'beacon?' beside it."
+in = "post"
+props = { fixed = true }
+
+[[item]]
+id = "lamp_oil"
+name = "a flask of lamp oil"
+description = "A stoppered clay flask of whale oil."
+in = "post"
+
+[[item]]
+id = "boundary_stone"
+name = "the boundary stone"
+description = "Waist-high and worn, carved with a lantern and a line of angular script nobody in the stead can read."
+in = "common"
+props = { fixed = true }

@@ -11,7 +11,8 @@ pub mod perceive;
 pub mod recognize;
 pub mod resolver;
 pub mod visibility;
+pub mod worldbuild;
 
-pub use engine::{Engine, EngineConfig, StopReason, launch, llm_minds};
+pub use engine::{Engine, EngineConfig, Growth, StopReason, launch, llm_minds};
 pub use mind::{LlmMind, Mind, MindConfig, ScriptedMind, SimError, TurnContext, TurnOutput};
 pub use resolver::Resolver;

@@ -30,12 +30,27 @@ paragraph.
 | `tone` | The content profile: tone, and how explicit violence and other content may be. Used by the referee and the narrator. |
 | `improvise` | How freely the referee may bring unlisted objects into being when someone reaches for them: `"strict"` (never), `"mundane"` (everyday objects that plausibly belong, nothing valuable or important; the default), or `"free"` (anything plausible). |
 
+## `[[region]]`
+
+An area places belong to: a village, a forest, a city ward, a whole country.
+Regions nest. When the world grows (see unexplored exits below), the
+worldbuilder reads the summaries of the regions around a new place, so a good
+summary keeps new places consistent with the old.
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `name` | Required. |
+| `summary` | Geography, climate, people, notable places, dangers, the feel of the area. |
+| `in` | The id of the larger region it is part of. |
+
 ## `[[location]]`
 
 | Field | Meaning |
 | --- | --- |
 | `id`, `name` | Required. |
 | `description` | What anyone there sees: layout, fixed scenery, notable features, and which way the exits lie. Required. |
+| `region` | The id of the region it belongs to. |
+| `x`, `y` | Optional position in metres east and north. Places without them are laid out from their exits' directions and travel times, so they are rarely needed. |
 | `props` | Optional table of extra properties. |
 
 ## `[[exit]]`
@@ -45,13 +60,26 @@ A one-way connection from one location to another, usually with its reverse.
 | Field | Meaning |
 | --- | --- |
 | `id` | Required. With `back`, the reverse exit gets the id `<id>_back`. |
-| `from`, `to` | Location ids. Required. |
+| `from`, `to` | Location ids. `from` is required; leave out `to` for an unexplored exit. |
+| `hint` | For an unexplored exit: what seems to lie that way, as a traveller would guess it ("a muddy track toward the hills"). |
 | `name` | What it is called from `from`: "the tavern door", "a narrow path up the cliff". Required. |
 | `direction` | Shown with the name: a compass direction, "up", "down", "through the arch". |
 | `description` | Optional. |
 | `travel_secs` | Seconds to walk through. Default 10. A street door is 10, a village path 60-300, a road between villages thousands. |
 | `back`, `back_direction` | Also create the reverse exit from `to` back to `from`, with this name and direction. Almost every exit should have one. |
 | `props` | `locked = true` blocks passage until someone unlocks it; `key = "<item id>"` names the key that opens it; `hidden = true` keeps it out of sight until found. |
+
+### Unexplored exits
+
+An exit with a `hint` and no `to` leads somewhere that doesn't exist yet. The
+first time someone goes through, the place beyond is made to fit: its
+position follows from the exit's direction and travel time, and the
+worldbuilder sees the regions, the places nearby, other unexplored exits
+pointing the same way (so two paths toward the same hill can meet at one
+place), and established facts about the area. The new place gets its own
+description, things, people and further unexplored exits, so the world keeps
+growing as characters explore. An unexplored exit can't have `back`; the way
+back is made with the place.
 
 ## `[[item]]`
 
@@ -142,6 +170,8 @@ A `set_prop` watcher fires once per run, and doesn't end anything.
 
 - 4 to 10 locations forming a connected map (some loops are good), with
   descriptions that mention what lies in each direction.
+- For a world meant to be explored, regions with good summaries and a few
+  unexplored exits with evocative hints leading off the edges of the map.
 - 2 to 4 player characters whose goals overlap or conflict, plus a few NPCs who
   belong to the place and have their own small wants.
 - A few items that matter to the goals (a key, a letter, a hidden stash), some

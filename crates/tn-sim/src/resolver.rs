@@ -246,8 +246,12 @@ fn fast_path_with(
             {
                 return fail(format!("{} is locked.", e.name));
             }
-            let Some(ExitTarget::Location { id: dest }) = e.target.clone() else {
-                return fail(format!("{} leads nowhere you can go yet.", e.name));
+            // An unexplored way leads somewhere made when the traveller gets
+            // there (see worldbuild).
+            let toward = match &e.target {
+                Some(ExitTarget::Location { id: dest }) => name_of(state, dest),
+                Some(ExitTarget::Stub { hint }) => format!("somewhere unexplored ({hint})"),
+                None => return fail(format!("{} leads nowhere you can go yet.", e.name)),
             };
             // The traveller is on the way (inside the exit) until the engine
             // brings them in when the journey ends.
@@ -267,11 +271,7 @@ fn fast_path_with(
                 .and_then(Value::as_i64)
                 .unwrap_or(10)
                 .max(1);
-            let summary = format!(
-                "{who} sets off by {} toward {}",
-                e.name,
-                name_of(state, &dest)
-            );
+            let summary = format!("{who} sets off by {} toward {toward}", e.name);
             Fast::Done(
                 vec![Effect {
                     actor: actor.clone(),
@@ -568,7 +568,7 @@ fn parse_ruling(resp: &tn_llm::CompletionResponse) -> Result<Ruling, String> {
 
 /// Some models send nested arrays or objects as JSON-encoded strings. Decode any
 /// string that parses as an array or object, recursively.
-fn unstring(v: Value) -> Value {
+pub(crate) fn unstring(v: Value) -> Value {
     match v {
         Value::String(s) => {
             let t = s.trim();

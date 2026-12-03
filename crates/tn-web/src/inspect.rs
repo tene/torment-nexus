@@ -25,6 +25,7 @@ use super::{App, WebResult, esc, page};
 pub(crate) fn routes() -> Router<App> {
     Router::new()
         .route("/b/{branch}/world", get(world_page))
+        .route("/b/{branch}/map", get(map_page))
         .route("/b/{branch}/at/{entity}", get(entity_page))
         .route("/b/{branch}/edit", post(edit))
 }
@@ -105,7 +106,7 @@ async fn world_page(State(app): State<App>, Path(branch): Path<String>) -> WebRe
         .unwrap_or_else(|| "World".into());
     let (_, state) = app.store.head_state(id).await?;
     let mut body = format!(
-        "<h1>{}</h1><p class=muted><a href='/b/{id}'>Back to the log</a> · {} · state as of now</p><h2>Places</h2><ul>",
+        "<h1>{}</h1><p class=muted><a href='/b/{id}'>Back to the log</a> · <a href='/b/{id}/map'>Map</a> · {} · state as of now</p><h2>Places</h2><ul>",
         esc(&name),
         esc(&b.label)
     );
@@ -241,7 +242,7 @@ fn location_sections(state: &WorldState, branch: BranchId, loc: &Entity) -> Stri
                     .get(id)
                     .map(|d| format!(" → {}", link(branch, d)))
                     .unwrap_or_default(),
-                _ => " → (not built yet)".into(),
+                _ => " → unexplored".into(),
             };
             format!("<li>{}{dir}{dest}{}</li>", link(branch, x), flags(x))
         })
@@ -631,4 +632,245 @@ async fn edit(
     }
     app.store.append(id, draft, vec![]).await?;
     Ok(Redirect::to(&back).into_response())
+}
+
+/// Display length for a real distance: true directions, compressed distances,
+/// so a cellar next door and a village an hour away both read clearly.
+fn shown(len: f64) -> f64 {
+    60.0 + 40.0 * (1.0 + len / 50.0).ln()
+}
+
+/// Schematic positions for drawing: walk the ways between places keeping each
+/// step's true direction but a compressed length, then push apart anything
+/// that still overlaps.
+fn schematic(state: &WorldState) -> std::collections::BTreeMap<EntityId, (f64, f64)> {
+    use std::collections::{BTreeMap, VecDeque};
+    use tn_world::geo;
+    let real: BTreeMap<EntityId, (f64, f64)> = state
+        .entities
+        .values()
+        .filter(|e| e.kind == EntityKind::Location)
+        .filter_map(|l| geo::position(l).map(|p| (l.id.clone(), p)))
+        .collect();
+    let mut adj: BTreeMap<EntityId, Vec<EntityId>> = BTreeMap::new();
+    for x in state
+        .entities
+        .values()
+        .filter(|e| e.kind == EntityKind::Exit)
+    {
+        if let (Some(from), Some(tn_core::ExitTarget::Location { id: to })) =
+            (&x.container, &x.target)
+            && real.contains_key(from)
+            && real.contains_key(to)
+        {
+            adj.entry(from.clone()).or_default().push(to.clone());
+            adj.entry(to.clone()).or_default().push(from.clone());
+        }
+    }
+    let mut pos: BTreeMap<EntityId, (f64, f64)> = BTreeMap::new();
+    let mut offset_x = 0.0;
+    for root in real.keys() {
+        if pos.contains_key(root) {
+            continue;
+        }
+        pos.insert(root.clone(), (offset_x, 0.0));
+        let mut queue = VecDeque::from([root.clone()]);
+        let mut stacked = 0.0;
+        while let Some(at) = queue.pop_front() {
+            let here = pos[&at];
+            let mut next = adj.get(&at).cloned().unwrap_or_default();
+            next.sort();
+            next.dedup();
+            for n in next {
+                if pos.contains_key(&n) {
+                    continue;
+                }
+                let (a, b) = (real[&at], real[&n]);
+                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                let len = (dx * dx + dy * dy).sqrt();
+                // Places on top of each other (a cellar, an upper floor) are
+                // drawn just below.
+                let (ux, uy) = if len < 1.0 {
+                    stacked += 1.0;
+                    (0.35 * stacked, -1.0)
+                } else {
+                    (dx / len, dy / len)
+                };
+                let d = shown(len);
+                pos.insert(n.clone(), (here.0 + ux * d, here.1 + uy * d));
+                queue.push_back(n);
+            }
+        }
+        offset_x = pos.values().map(|p| p.0).fold(f64::MIN, f64::max) + 250.0;
+    }
+    // Push apart anything closer than a label's width.
+    let ids: Vec<EntityId> = pos.keys().cloned().collect();
+    for _ in 0..200 {
+        let mut moved = false;
+        for i in 0..ids.len() {
+            for j in i + 1..ids.len() {
+                let (a, b) = (pos[&ids[i]], pos[&ids[j]]);
+                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                let d = (dx * dx + dy * dy).sqrt();
+                let min = 110.0;
+                if d < min {
+                    let (ux, uy) = if d < 0.01 {
+                        (0.0, -1.0)
+                    } else {
+                        (dx / d, dy / d)
+                    };
+                    let push = (min - d) / 2.0;
+                    pos.insert(ids[i].clone(), (a.0 - ux * push, a.1 - uy * push));
+                    pos.insert(ids[j].clone(), (b.0 + ux * push, b.1 + uy * push));
+                    moved = true;
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    pos
+}
+
+/// The world drawn as a schematic map: places, the ways between them,
+/// unexplored ways trailing off, and who is where.
+async fn map_page(State(app): State<App>, Path(branch): Path<String>) -> WebResult<Html<String>> {
+    use tn_world::geo;
+    let id = parse_branch(&branch)?;
+    let (_, state) = app.store.head_state(id).await?;
+    let pos = schematic(&state);
+    let mut body = format!(
+        "<h1>Map</h1><p class=muted><a href='/b/{id}/world'>World</a> · <a href='/b/{id}'>Log</a> · \
+         {} places · north is up; directions are true, distances shortened · dashed lines are unexplored ways</p>",
+        pos.len()
+    );
+    if pos.is_empty() {
+        body.push_str("<p class=muted>No place here has coordinates yet.</p>");
+        return Ok(page("Map", &body));
+    }
+    type Point = (f64, f64);
+    let stubs: Vec<(&Entity, Point, Point)> = geo::stubs(&state)
+        .into_iter()
+        .filter_map(|s| {
+            let origin = s.container.as_ref()?;
+            let from = *pos.get(origin)?;
+            let (a, b) = (
+                geo::position(state.get(origin)?)?,
+                geo::implied_position(&state, s)?,
+            );
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let len = (dx * dx + dy * dy).sqrt();
+            let (ux, uy) = if len < 1.0 {
+                (0.0, -1.0)
+            } else {
+                (dx / len, dy / len)
+            };
+            let d = shown(len) * 0.7;
+            Some((s, from, (from.0 + ux * d, from.1 + uy * d)))
+        })
+        .collect();
+    let (mut x0, mut x1, mut y0, mut y1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+    for (x, y) in pos.values().copied().chain(stubs.iter().map(|s| s.2)) {
+        x0 = x0.min(x);
+        x1 = x1.max(x);
+        y0 = y0.min(y);
+        y1 = y1.max(y);
+    }
+    let pad = 60.0;
+    let (x0, y0, x1, y1) = (x0 - pad * 1.6, y0 - pad, x1 + pad * 1.6, y1 + pad);
+    let (w, h) = (x1 - x0, y1 - y0);
+    // SVG y grows downward; north is up.
+    let sx = |x: f64| x - x0;
+    let sy = |y: f64| y1 - y;
+    let (r, font) = (7.0, 12.0);
+    let mut svg = format!(
+        "<svg class=map viewBox='0 0 {w:.1} {h:.1}' role=img aria-label='Map of the world' \
+         style='width:100%;max-width:{:.0}px;height:auto;max-height:85vh;display:block;margin:0 auto' \
+         font-family='system-ui, sans-serif'>",
+        w * 1.4
+    );
+    let mut drawn: Vec<(EntityId, EntityId)> = Vec::new();
+    for x in state
+        .entities
+        .values()
+        .filter(|e| e.kind == EntityKind::Exit)
+    {
+        let (Some(from), Some(tn_core::ExitTarget::Location { id: to })) =
+            (&x.container, &x.target)
+        else {
+            continue;
+        };
+        let key = if from < to {
+            (from.clone(), to.clone())
+        } else {
+            (to.clone(), from.clone())
+        };
+        let (Some(a), Some(b)) = (pos.get(from), pos.get(to)) else {
+            continue;
+        };
+        if drawn.contains(&key) {
+            continue;
+        }
+        drawn.push(key);
+        let locked = x.props.get("locked").and_then(Value::as_bool) == Some(true);
+        svg.push_str(&format!(
+            "<line x1='{:.1}' y1='{:.1}' x2='{:.1}' y2='{:.1}' stroke='var(--muted)' stroke-width='2'{}><title>{}</title></line>",
+            sx(a.0), sy(a.1), sx(b.0), sy(b.1),
+            if locked { " stroke-dasharray='3 3'" } else { "" },
+            esc(&x.name)
+        ));
+    }
+    for (s, a, b) in &stubs {
+        let hint = match &s.target {
+            Some(tn_core::ExitTarget::Stub { hint }) => hint.clone(),
+            _ => String::new(),
+        };
+        svg.push_str(&format!(
+            "<g><title>{}: {}</title><line x1='{:.1}' y1='{:.1}' x2='{:.1}' y2='{:.1}' stroke='var(--accent)' \
+             stroke-width='2' stroke-dasharray='5 4'/>\
+             <text x='{:.1}' y='{:.1}' font-size='{:.0}' font-weight='700' fill='var(--accent)' text-anchor='middle' dominant-baseline='middle'>?</text></g>",
+            esc(&s.name), esc(&hint),
+            sx(a.0), sy(a.1), sx(b.0), sy(b.1),
+            sx(b.0), sy(b.1), font * 1.3
+        ));
+    }
+    for (lid, (x, y)) in &pos {
+        let Some(l) = state.get(lid) else { continue };
+        let people: Vec<String> = state
+            .contents(lid)
+            .filter(|e| e.kind == EntityKind::Character)
+            .map(|c| c.name.clone())
+            .collect();
+        let generated = l.props.get("generated").and_then(Value::as_bool) == Some(true);
+        svg.push_str(&format!(
+            "<a href='/b/{id}/at/{}'><title>{}{}</title>\
+             <circle cx='{:.1}' cy='{:.1}' r='{r}' fill='{}' stroke='var(--fg)' stroke-width='1.5'/>\
+             <text x='{:.1}' y='{:.1}' font-size='{font}' fill='var(--fg)' text-anchor='middle'>{}</text>",
+            esc(lid.as_str()),
+            esc(&l.name),
+            if people.is_empty() { String::new() } else { format!(": {}", esc(&people.join(", "))) },
+            sx(*x), sy(*y),
+            if generated { "var(--accent)" } else { "var(--bg)" },
+            sx(*x), sy(*y) - r - 5.0,
+            esc(&l.name)
+        ));
+        if !people.is_empty() {
+            let label = if people.len() > 2 {
+                format!("{} people", people.len())
+            } else {
+                people.join(", ")
+            };
+            svg.push_str(&format!(
+                "<text x='{:.1}' y='{:.1}' font-size='{:.0}' fill='var(--accent)' text-anchor='middle'>{}</text>",
+                sx(*x), sy(*y) + r + font, font * 0.85,
+                esc(&label)
+            ));
+        }
+        svg.push_str("</a>");
+    }
+    svg.push_str("</svg>");
+    body.push_str(&svg);
+    body.push_str("<p class=muted>Filled circles are places made while exploring. Hover for names, people and where unexplored ways seem to lead; click a place to look around it.</p>");
+    Ok(page("Map", &body))
 }
