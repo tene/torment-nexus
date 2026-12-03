@@ -110,6 +110,24 @@ fn intent_text(i: &Intent, n: &Names) -> String {
             }
         ),
         Intent::Message { channel, text } => format!("message {channel}: {text}"),
+        Intent::Choose {
+            choice,
+            picks,
+            points,
+            ..
+        } => format!("choose {choice}: {}", choice_picks(picks, points)),
+    }
+}
+
+fn choice_picks(picks: &[String], points: &std::collections::BTreeMap<String, i64>) -> String {
+    if points.is_empty() {
+        picks.join(", ")
+    } else {
+        points
+            .iter()
+            .map(|(k, v)| format!("{k} {v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 

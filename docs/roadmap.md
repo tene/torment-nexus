@@ -140,6 +140,10 @@ prefetching places near idle characters with spare budget.
   notifications.
 - Watchers with LLM judges, quests, achievements, XP, sheet changes as rewards
   (§11.1).
+- Done: development choices (levels from XP, pending choices, the `choose`
+  tool, pick/points/budget validation with requires and excludes, generated
+  options, agent/human/agent-proposes choosers and a web page to choose or
+  confirm). Not yet: referee review of picks, expiry to a default.
 - Development choices: pending choices, the `choose` tool, validation and
   approval, generated options (§11.2).
 - Catalogs and point-buy character creation with an insertion step (§11.3).

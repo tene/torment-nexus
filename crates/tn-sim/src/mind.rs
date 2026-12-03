@@ -352,8 +352,49 @@ pub fn intent_from_tool(name: &str, input: &Value) -> Result<Intent, String> {
                 },
             }
         }
+        "choose" => Intent::Choose {
+            choice: arg(input, "choice")
+                .ok_or("choose needs \"choice\"")?
+                .to_owned(),
+            picks: input
+                .get("picks")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_owned())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            points: input
+                .get("points")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| Some((k.clone(), v.as_i64()?)))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            reasoning: arg(input, "reasoning").unwrap_or("").to_owned(),
+        },
         other => return Err(format!("unknown tool {other}")),
     })
+}
+
+/// The tool for making a development choice, offered while one is waiting.
+pub fn choose_tool() -> ToolDef {
+    let s = |d: &str| json!({"type": "string", "description": d});
+    tool(
+        "choose",
+        "Make one of the choices waiting for you: pick options by id, or spend points on them. Your reasoning stays private.",
+        json!({
+            "choice": s("The choice's id in brackets."),
+            "picks": {"type": "array", "items": {"type": "string"}, "description": "Option ids you pick."},
+            "points": {"type": "object", "additionalProperties": {"type": "integer"}, "description": "For spending points: option id to points."},
+            "reasoning": s("Why, in your character's voice or as their author.")
+        }),
+        &["choice"],
+    )
 }
 
 /// "morning", "afternoon" and so on, so minds don't greet the dawn with "evening".
@@ -571,10 +612,27 @@ impl Mind for LlmMind {
                 channels.join("\n- ")
             )
         };
-        let progress = match p.own_entity().await? {
+        let me = p.own_entity().await?;
+        let choices: Vec<(String, crate::choices::Pending)> = me
+            .as_ref()
+            .map(|e| {
+                crate::choices::pending(e)
+                    .into_iter()
+                    .filter(|(_, c)| c.chooser != tn_world::Chooser::Human && c.proposal.is_none())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let progress = match &me {
             Some(me) => {
                 let mut out = String::new();
-                let quests = crate::watchers::quest_lines(&me);
+                if !choices.is_empty() {
+                    out.push_str(
+                        "\n\nChoices waiting for you (make one with the choose tool when you're ready; you can act meanwhile):\n- ",
+                    );
+                    let lines: Vec<String> = choices.iter().map(|(id, c)| c.describe(id)).collect();
+                    out.push_str(&lines.join("\n- "));
+                }
+                let quests = crate::watchers::quest_lines(me);
                 if !quests.is_empty() {
                     out.push_str("\n\nYour quests:\n- ");
                     out.push_str(&quests.join("\n- "));
@@ -610,6 +668,9 @@ impl Mind for LlmMind {
         }
         for t in mind_tools(self.config.private_tools) {
             req = req.tool(t);
+        }
+        if !choices.is_empty() {
+            req = req.tool(choose_tool());
         }
 
         let mut nudged = false;
@@ -681,7 +742,28 @@ impl Mind for LlmMind {
                     "note_search" if self.config.private_tools => Ok(self
                         .search_notes(p, arg(&input, "query").unwrap_or(""))
                         .await?),
-                    world => match intent_from_tool(world, &input) {
+                    world => match intent_from_tool(world, &input).and_then(|intent| {
+                        // Check a choice now, so a bad pick can be corrected this turn.
+                        if let Intent::Choose {
+                            choice,
+                            picks,
+                            points,
+                            reasoning,
+                        } = &intent
+                        {
+                            let pick = crate::choices::Pick {
+                                picks: picks.clone(),
+                                points: points.clone(),
+                                reasoning: reasoning.clone(),
+                                by: "agent".into(),
+                            };
+                            match &me {
+                                Some(e) => crate::choices::validate(e, choice, &pick)?,
+                                None => return Err("you don't exist".into()),
+                            };
+                        }
+                        Ok(intent)
+                    }) {
                         Ok(intent) => {
                             return Ok(TurnOutput {
                                 records,

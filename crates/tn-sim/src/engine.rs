@@ -564,6 +564,120 @@ impl Engine {
         if w.effect() == "end_scenario" {
             self.ended = Some(format!("{} ({})", w.description, name_of(&state, who)));
         }
+        if let Some(c) = &w.choose {
+            self.offer_choice(who, c).await?;
+        }
+        self.level_up(who).await?;
+        Ok(())
+    }
+
+    /// If `who`'s XP has passed a level threshold, raise their level and offer
+    /// the world's level-up choice once per level gained.
+    async fn level_up(&mut self, who: &EntityId) -> Result<(), SimError> {
+        if self.world.world.levels.is_empty() {
+            return Ok(());
+        }
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let Some(e) = state.get(who) else {
+            return Ok(());
+        };
+        let xp = e
+            .props
+            .get(crate::watchers::XP)
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let reached = crate::choices::level_for(&self.world.world.levels, xp);
+        let was = e
+            .props
+            .get(crate::choices::LEVEL)
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(1);
+        if reached <= was {
+            return Ok(());
+        }
+        self.write(
+            EventDraft::new(
+                self.now,
+                EventKind::StateChange(vec![tn_core::StateOp::SetProp {
+                    entity: who.clone(),
+                    key: crate::choices::LEVEL.into(),
+                    value: serde_json::json!(reached),
+                }]),
+                Visibility::System,
+            )
+            .by(who.clone())
+            .source(Source::Engine),
+            vec![],
+        )
+        .await?;
+        self.whisper(who, format!("You reached level {reached}."), Source::Engine)
+            .await?;
+        if let Some(c) = self.world.world.level_up.clone() {
+            for _ in was..reached {
+                self.offer_choice(who, &c).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Offer choice `def` to `who`, generating options if it asks for them.
+    pub async fn offer_choice(&mut self, who: &EntityId, def: &str) -> Result<(), SimError> {
+        let Some(def) = self.world.choices.iter().find(|c| c.id == def).cloned() else {
+            return Ok(());
+        };
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let Some(e) = state.get(who).cloned() else {
+            return Ok(());
+        };
+        let mut options = def.options.clone();
+        if let (Some(n), Some(judge)) = (def.generate, &self.judge) {
+            let deeds: Vec<String> = self
+                .store
+                .events(
+                    self.branch,
+                    &EventQuery {
+                        actor: Some(who.clone()),
+                        kind_tag: Some("outcome".into()),
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .into_iter()
+                .filter_map(|ev| match ev.kind {
+                    EventKind::Outcome { summary, .. } => Some(format!("- {summary}")),
+                    _ => None,
+                })
+                .collect();
+            let deeds = &deeds[deeds.len().saturating_sub(25)..];
+            let (more, _) = judge.propose_options(&e, deeds, &def, n).await?;
+            options.extend(more);
+        }
+        if options.is_empty() {
+            tracing::warn!(choice = %def.id, "no options to offer");
+            return Ok(());
+        }
+        let chooser = crate::choices::chooser_for(&e, &def, self.world.world.chooser);
+        let Some((ops, id)) = crate::choices::offer(&state, who, &def, options, chooser) else {
+            return Ok(());
+        };
+        self.write(
+            EventDraft::new(self.now, EventKind::StateChange(ops), Visibility::System)
+                .by(who.clone())
+                .source(Source::Engine),
+            vec![],
+        )
+        .await?;
+        let text = match chooser {
+            tn_world::Chooser::Human => format!(
+                "Your author has a choice to make for you: {}",
+                def.prompt.trim()
+            ),
+            _ => format!(
+                "You have a choice to make [{id}]: {} Use the choose tool when you're ready; you can act meanwhile.",
+                def.prompt.trim()
+            ),
+        };
+        self.whisper(who, text, Source::Engine).await?;
         Ok(())
     }
 

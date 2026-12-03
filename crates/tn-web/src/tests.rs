@@ -592,4 +592,99 @@ description = "An old keeper."
             "unexplored ways are dashed"
         );
     }
+
+    #[tokio::test]
+    async fn a_human_confirms_a_proposed_choice() {
+        let store = Store::open_in_memory().await.unwrap();
+        let wf = tn_world::WorldFile::parse(&format!(
+            "{ISLAND}\n[[choice]]\nid = \"perk\"\nprompt = \"Choose a perk.\"\nchooser = \"agent_proposes\"\n\
+             [[choice.option]]\nid = \"keen\"\nname = \"Keen Eyes\"\ndescription = \"You see ships first.\"\n\
+             [[choice.option]]\nid = \"calm\"\nname = \"Calm\"\ndescription = \"Storms don't rattle you.\"\n"
+        ))
+        .unwrap();
+        let (_, b) = tn_world::import(&store, &wf).await.unwrap();
+        let (_, state) = store.head_state(b.id).await.unwrap();
+        let keeper = tn_core::EntityId::from("keeper");
+        let (ops, id) = tn_sim::choices::offer(
+            &state,
+            &keeper,
+            &wf.choices[0],
+            wf.choices[0].options.clone(),
+            tn_world::Chooser::AgentProposes,
+        )
+        .unwrap();
+        let mut state = state;
+        state.apply_all(&ops).unwrap();
+        let pick = tn_sim::choices::Pick {
+            picks: vec!["calm".into()],
+            reasoning: "Storms are my life.".into(),
+            ..Default::default()
+        };
+        let mut ops = ops;
+        ops.extend(tn_sim::choices::propose(&state, &keeper, &id, &pick).unwrap());
+        store
+            .append(
+                b.id,
+                tn_core::EventDraft::new(
+                    wf.start_time(),
+                    tn_core::EventKind::StateChange(ops),
+                    tn_core::Visibility::System,
+                ),
+                vec![],
+            )
+            .await
+            .unwrap();
+        let app = app(App::new(store.clone(), None, Some("sesame".into())));
+        let page = format!("/b/{}/choices", b.id);
+        let (status, html) = get_text(&app, &page).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(
+            html.contains("Choose a perk.") && html.contains("Proposed: calm"),
+            "{html}"
+        );
+        assert!(html.contains("name='pick_calm' checked"), "{html}");
+        assert!(html.contains("Confirm"));
+
+        // Signed out: sent to sign in.
+        let (status, _, _) = send(
+            &app,
+            form(&format!("/b/{}/choose", b.id), "", "character=keeper"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let cookie = signed_in(&app).await;
+        let (status, _, body) = send(
+            &app,
+            form(
+                &format!("/b/{}/choose", b.id),
+                &cookie,
+                &format!("character=keeper&choice={id}&pick_calm=on&pick_keen=on"),
+            ),
+        )
+        .await;
+        assert!(body.contains("pick exactly 1"), "{status} {body}");
+        let (status, _, _) = send(
+            &app,
+            form(
+                &format!("/b/{}/choose", b.id),
+                &cookie,
+                &format!("character=keeper&choice={id}&pick_calm=on"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (_, state) = store.head_state(b.id).await.unwrap();
+        let k = state.get(&keeper).unwrap();
+        assert_eq!(k.props["perks"], serde_json::json!(["calm"]));
+        assert_eq!(k.props["chosen"][0]["by"], serde_json::json!("human"));
+        assert_eq!(
+            k.props["chosen"][0]["reasoning"],
+            serde_json::json!("Storms are my life.")
+        );
+        let (_, html) = get_text(&app, &page).await;
+        assert!(
+            html.contains("Perks: calm") && !html.contains("Confirm"),
+            "{html}"
+        );
+    }
 }

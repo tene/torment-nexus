@@ -54,6 +54,8 @@ pub struct WorldFile {
     pub rulebook: Vec<RulebookDef>,
     #[serde(default, rename = "quest")]
     pub quests: Vec<QuestDef>,
+    #[serde(default, rename = "choice")]
+    pub choices: Vec<ChoiceDef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -78,6 +80,92 @@ pub struct WorldMeta {
     /// The mechanics the referee rules by.
     #[serde(default)]
     pub ruleset: Ruleset,
+    /// Who makes development choices, unless a choice or character says
+    /// otherwise.
+    #[serde(default)]
+    pub chooser: Chooser,
+    /// XP needed for each level after the first: `[100, 300, 600]`.
+    #[serde(default)]
+    pub levels: Vec<i64>,
+    /// A choice id offered on each level gained.
+    #[serde(default)]
+    pub level_up: Option<String>,
+}
+
+/// Who makes a development choice (design §11.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Chooser {
+    /// The character's own mind.
+    #[default]
+    Agent,
+    /// A human, in the web UI.
+    Human,
+    /// The mind picks and explains; a human confirms or overrides.
+    AgentProposes,
+}
+
+/// Something pickable in a choice: a perk, a skill, a power, a drawback.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptionDef {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// Added to the sheet when picked; the description if not given.
+    #[serde(default)]
+    pub sheet: Option<String>,
+    /// Points it costs under a budget. Negative for drawbacks that grant points.
+    #[serde(default = "one")]
+    pub cost: i64,
+    /// Most points that can go into it when allocating.
+    #[serde(default)]
+    pub max: Option<i64>,
+    /// Each must hold: an option id the character has, or "level>=N", "xp>=N".
+    #[serde(default)]
+    pub requires: Vec<String>,
+    /// Option ids it can't be taken with.
+    #[serde(default)]
+    pub excludes: Vec<String>,
+}
+
+fn one() -> i64 {
+    1
+}
+
+/// A development choice (design §11.2), offered by a watcher's `choose` or on
+/// levelling up.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChoiceDef {
+    pub id: String,
+    /// "You have reached a new level. Choose one perk."
+    pub prompt: String,
+    /// Pick this many options (the default is 1, unless points or budget is set).
+    #[serde(default)]
+    pub pick: Option<u32>,
+    /// Spread this many points among the options (each up to its `max`).
+    #[serde(default)]
+    pub points: Option<i64>,
+    /// Pick any options whose costs fit this budget; drawbacks add points.
+    #[serde(default)]
+    pub budget: Option<i64>,
+    #[serde(default, rename = "option")]
+    pub options: Vec<OptionDef>,
+    /// Instead of (or as well as) fixed options, have a model propose this
+    /// many, grounded in what the character has done.
+    #[serde(default)]
+    pub generate: Option<u32>,
+    /// What generated options should be: "a perk", "a combat technique".
+    #[serde(default)]
+    pub about: Option<String>,
+    /// Framed as something the character does in the world (training), taking
+    /// this long; otherwise it is out of character and takes no time.
+    #[serde(default)]
+    pub takes_minutes: Option<i64>,
+    #[serde(default)]
+    pub chooser: Option<Chooser>,
 }
 
 /// When the referee rolls dice (design §8.2).
@@ -408,6 +496,9 @@ pub struct WatcherDef {
     /// What they are told; the description if not given.
     #[serde(default)]
     pub message: Option<String>,
+    /// A choice id offered to the earner.
+    #[serde(default)]
+    pub choose: Option<String>,
 }
 
 impl WatcherDef {
@@ -418,6 +509,7 @@ impl WatcherDef {
             || self.give.is_some()
             || self.achievement
             || self.offer.is_some()
+            || self.choose.is_some()
             || !self.notify.is_empty()
     }
 
@@ -661,6 +753,11 @@ impl WorldFile {
             {
                 return bad(format!("offers unknown quest {q}"));
             }
+            if let Some(c) = &w.choose
+                && !self.choices.iter().any(|x| &x.id == c)
+            {
+                return bad(format!("offers unknown choice {c}"));
+            }
             for n in &w.notify {
                 if !character(n) {
                     return bad(format!("notifies unknown character {n}"));
@@ -752,6 +849,36 @@ impl WorldFile {
                     q.id
                 )));
             }
+        }
+        let mut choice_ids = BTreeSet::new();
+        for c in &self.choices {
+            let bad = |what: String| Err(WorldError::Invalid(format!("choice {}: {what}", c.id)));
+            if c.id.is_empty() || !choice_ids.insert(c.id.as_str()) {
+                return bad("duplicate or empty id".into());
+            }
+            let modes = [c.pick.is_some(), c.points.is_some(), c.budget.is_some()];
+            if modes.iter().filter(|m| **m).count() > 1 {
+                return bad("use only one of pick, points and budget".into());
+            }
+            if c.options.is_empty() && c.generate.is_none() {
+                return bad("needs options or generate".into());
+            }
+            let mut seen = BTreeSet::new();
+            for o in &c.options {
+                if o.id.is_empty() || !seen.insert(o.id.as_str()) {
+                    return bad(format!("duplicate or empty option id {:?}", o.id));
+                }
+            }
+        }
+        if let Some(l) = &self.world.level_up
+            && !self.choices.iter().any(|c| &c.id == l)
+        {
+            return Err(WorldError::Invalid(format!(
+                "level_up names unknown choice {l}"
+            )));
+        }
+        if self.world.levels.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(WorldError::Invalid("levels must increase".into()));
         }
         let mut books = BTreeSet::new();
         for b in &self.rulebook {
