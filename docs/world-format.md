@@ -31,6 +31,8 @@ paragraph.
 | `improvise` | How freely the referee may bring unlisted objects into being when someone reaches for them: `"strict"` (never), `"mundane"` (everyday objects that plausibly belong, nothing valuable or important; the default), or `"free"` (anything plausible). |
 | `ruleset` | The mechanics the referee rules by: `"narrative"` (prose rulings, a d20 with bands when a roll is called for; the default), `"d20"` (d20 + modifier against a difficulty class), or `"pbta"` (2d6 + stat: 10+, 7-9, 6-). Anything more specific goes in `[[rulebook]]`. |
 | `dice` | When the referee rolls: `"never"`, `"discretion"` (when an outcome is genuinely uncertain; the default) or `"contested"` (every opposed or uncertain attempt). Rolls are recorded in the log, and the referee must honour them. |
+| `chooser` | Who makes development choices: `"agent"` (the character's own mind; the default), `"human"` (you, on the Progress and choices page), or `"agent_proposes"` (the mind picks and explains, you confirm or change it). A choice or a character's `chooser` prop can override it. |
+| `levels`, `level_up` | XP needed for each level after the first (`[100, 300, 600]`), and a `[[choice]]` id offered on each level gained. Characters' `level` prop follows their `xp`. |
 
 ## `[[region]]`
 
@@ -192,6 +194,7 @@ property, or rewarding whoever earned it.
 | `achievement` | `true` to list the description among the earner's `achievements`. |
 | `offer` | A quest id offered to the earner. |
 | `notify`, `message` | Characters told, wherever they are, and what they're told (by default, who did what). |
+| `choose` | A `[[choice]]` id offered to the earner. |
 
 A reward fires once per character: who earned what is kept in their `earned`
 prop, so it survives restarts and branches. The earner is `who`, or the
@@ -239,6 +242,46 @@ sheet = "Road Warden: travellers on this road trust you."
 
 A character's progress is ordinary state on them (`quests`, `xp`,
 `achievements`), visible in the inspector and editable there.
+
+## `[[choice]]`
+
+A development choice (a perk, skill points, a power), offered by a watcher's
+`choose` or on levelling up. It waits on the character until it's made; their
+mind sees it every turn with a `choose` tool and can act meanwhile. Picks are
+checked in code, and a bad pick comes back to the mind with the reason.
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `prompt` | Required. The prompt is what the chooser reads: "You have reached a new level. Choose one perk." |
+| `pick` | Pick this many options (1 if nothing else is set). |
+| `points` | Instead, spread this many points among the options, each up to its `max`. They go in the character's `skills`. |
+| `budget` | Instead, pick any options whose `cost` totals at most this; drawbacks with a negative cost add points. |
+| `[[choice.option]]` | The options: `id`, `name`, `description`, and optionally `sheet` (what goes on the sheet; the description otherwise), `cost` (default 1), `max`, `requires` (option ids the character must have, or `"level>=3"`, `"xp>=500"`) and `excludes` (option ids it can't be taken with, either way round). |
+| `generate`, `about` | Have a model propose this many more options, grounded in what the character has actually done, of the kind `about` describes ("a thief's perk"). |
+| `takes_minutes` | An in-character choice (training, meditation) takes this long in the world; otherwise it takes no time. |
+| `chooser` | Overrides the world's `chooser` for this choice. |
+
+Picked options go on the sheet and in the character's `perks`, so the referee
+sees them and later `requires` and `excludes` can refer to them. Each choice
+made is kept in `chosen`, with who made it and why.
+
+```toml
+[world]
+levels = [100, 300, 600]
+level_up = "perk"
+
+[[choice]]
+id = "perk"
+prompt = "You have reached a new level. Choose one perk."
+generate = 2
+about = "a perk that grows out of how they have been fighting"
+
+[[choice.option]]
+id = "fire-affinity"
+name = "Fire Affinity"
+description = "Resistant to heat; fire spells cost half."
+excludes = ["frost-affinity"]
+```
 
 ## `[[rulebook]]`
 

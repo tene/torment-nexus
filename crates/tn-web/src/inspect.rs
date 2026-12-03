@@ -106,7 +106,7 @@ async fn world_page(State(app): State<App>, Path(branch): Path<String>) -> WebRe
         .unwrap_or_else(|| "World".into());
     let (_, state) = app.store.head_state(id).await?;
     let mut body = format!(
-        "<h1>{}</h1><p class=muted><a href='/b/{id}'>Back to the log</a> · <a href='/b/{id}/map'>Map</a> · {} · state as of now</p><h2>Places</h2><ul>",
+        "<h1>{}</h1><p class=muted><a href='/b/{id}'>Back to the log</a> · <a href='/b/{id}/map'>Map</a> · <a href='/b/{id}/choices'>Progress and choices</a> · {} · state as of now</p><h2>Places</h2><ul>",
         esc(&name),
         esc(&b.label)
     );

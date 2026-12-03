@@ -4,6 +4,7 @@
 
 pub mod cartographer;
 pub mod channels;
+pub mod choices;
 pub mod describe;
 pub mod dice;
 pub mod engine;

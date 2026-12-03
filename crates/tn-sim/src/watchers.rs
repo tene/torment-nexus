@@ -420,6 +420,117 @@ impl Judge {
     }
 }
 
+impl Judge {
+    /// Propose `n` options for a choice, grounded in what the character has
+    /// actually done, so growth follows play.
+    pub async fn propose_options(
+        &self,
+        who: &tn_core::Entity,
+        deeds: &[String],
+        def: &tn_world::ChoiceDef,
+        n: u32,
+    ) -> Result<(Vec<tn_world::OptionDef>, Option<LlmCallId>), LlmError> {
+        let role = ["worldbuild", "resolver", "narrator", "player"]
+            .iter()
+            .find(|r| self.gateway.profile_for_role(r).is_some())
+            .ok_or_else(|| LlmError::UnknownRole("worldbuild".into()))?;
+        let ctx = CallContext {
+            role: (*role).into(),
+            ..self.ctx.clone()
+        };
+        let existing: Vec<String> = def
+            .options
+            .iter()
+            .map(|o| format!("- {}: {}", o.name, o.description))
+            .collect();
+        let ask = format!(
+            "{} [{}]\nSheet:\n{}\n\nWhat they have done lately:\n{}\n\n{}\n\n\
+             Propose {n} options for this choice: {}. Each should grow out of what they have actually done \
+             (\"you spent the last weeks picking locks, so...\"), fit the world, and be concrete about what \
+             it lets them do and its limits. Make them different from each other{}. Call propose_options once.",
+            who.name,
+            who.id,
+            who.prop_str("sheet").unwrap_or("").trim(),
+            if deeds.is_empty() {
+                "(nothing yet)".into()
+            } else {
+                deeds.join("\n")
+            },
+            def.prompt.trim(),
+            def.about.as_deref().unwrap_or("something they can pick"),
+            if existing.is_empty() {
+                String::new()
+            } else {
+                format!(" and from these existing options:\n{}", existing.join("\n"))
+            }
+        );
+        let req = CompletionRequest::new()
+            .system_cached(
+                "You design character growth for a story game: perks, techniques and skills that \
+                 reward what a character has actually done.",
+            )
+            .user(ask)
+            .tool(ToolDef {
+                name: "propose_options".into(),
+                description: "The proposed options.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {"options": {"type": "array", "items": {"type": "object", "properties": {
+                        "id": {"type": "string", "description": "A short id, lowercase with hyphens."},
+                        "name": {"type": "string"},
+                        "description": {"type": "string", "description": "What it is, for choosing."},
+                        "sheet": {"type": "string", "description": "What goes on the sheet: what it lets them do and its limits."}
+                    }, "required": ["id", "name", "description"]}}},
+                    "required": ["options"]
+                }),
+            })
+            .max_tokens(2000);
+        let out = self.gateway.complete(&ctx, &req).await?;
+        let call = Some(LlmCallId(out.id));
+        // Read leniently: models add fields of their own.
+        let text = |v: &Value, k: &str| {
+            v.get(k)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned()
+        };
+        let mut options: Vec<tn_world::OptionDef> = out
+            .response
+            .tool_uses()
+            .find(|(_, n, _)| *n == "propose_options")
+            .and_then(|(_, _, i)| {
+                crate::resolver::unstring(i.clone())
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .cloned()
+            })
+            .unwrap_or_default()
+            .iter()
+            .map(|v| tn_world::OptionDef {
+                id: text(v, "id"),
+                name: text(v, "name"),
+                description: text(v, "description"),
+                sheet: Some(text(v, "sheet")).filter(|s| !s.is_empty()),
+                cost: 1,
+                ..Default::default()
+            })
+            .collect();
+        options.retain(|o| !o.id.trim().is_empty() && !o.name.trim().is_empty());
+        let mut seen: Vec<String> = def.options.iter().map(|o| o.id.clone()).collect();
+        for o in options.iter_mut() {
+            let mut id = o.id.trim().to_lowercase().replace(' ', "-");
+            while seen.contains(&id) {
+                id.push('2');
+            }
+            seen.push(id.clone());
+            o.id = id;
+        }
+        options.truncate(n as usize);
+        Ok((options, call))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

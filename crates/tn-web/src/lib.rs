@@ -23,6 +23,7 @@ use tn_core::{
 use tn_store::{EventQuery, Store};
 
 mod inspect;
+mod progress;
 mod runs;
 mod worlds;
 
@@ -40,6 +41,7 @@ pub fn app(app: App) -> Router {
         .merge(worlds::routes())
         .merge(runs::routes())
         .merge(inspect::routes())
+        .merge(progress::routes())
         .with_state(app)
 }
 
@@ -565,7 +567,7 @@ async fn branch_log(
     let body = body.replacen(
         "</h1>",
         &format!(
-            "</h1>{controls}<p><a href='/b/{branch}/world'>Look around the world</a> · <a href='/b/{branch}/map'>Map</a></p>\
+            "</h1>{controls}<p><a href='/b/{branch}/world'>Look around the world</a> · <a href='/b/{branch}/map'>Map</a> · <a href='/b/{branch}/choices'>Progress and choices</a></p>\
              <p>Read the story as: {}</p>",
             readers.join(" · ")
         ),

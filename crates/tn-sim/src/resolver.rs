@@ -478,6 +478,67 @@ fn fast_path_with(
                 speech_duration(text),
             )
         }
+        Intent::Choose {
+            choice,
+            picks,
+            points,
+            reasoning,
+        } => {
+            let pick = crate::choices::Pick {
+                picks: picks.clone(),
+                points: points.clone(),
+                reasoning: reasoning.clone(),
+                by: "agent".into(),
+            };
+            let Some(pending) = state
+                .get(actor)
+                .and_then(|e| crate::choices::pending(e).remove(choice))
+            else {
+                return fail(format!("There is no choice {choice} waiting for you."));
+            };
+            let d = pending
+                .takes_minutes
+                .map(|m| m.clamp(0, 24 * 60) * 60)
+                .unwrap_or(1)
+                .max(1);
+            let (ops, you) = match pending.chooser {
+                tn_world::Chooser::Human => {
+                    return fail("That choice is your author's to make, not yours.".into());
+                }
+                tn_world::Chooser::AgentProposes => {
+                    match crate::choices::propose(state, actor, choice, &pick) {
+                        Ok(ops) => (
+                            ops,
+                            "You settle on your choice; your author will confirm it.".to_owned(),
+                        ),
+                        Err(e) => return fail(format!("That choice doesn't work: {e}.")),
+                    }
+                }
+                tn_world::Chooser::Agent => {
+                    match crate::choices::apply(state, actor, choice, &pick) {
+                        Ok((ops, names)) => (ops, format!("You chose: {names}.")),
+                        Err(e) => return fail(format!("That choice doesn't work: {e}.")),
+                    }
+                }
+            };
+            state.apply_all(&ops).expect("validated choice applies");
+            let summary = format!("{who} chose ({}): {you}", pending.prompt.trim());
+            Fast::Done(
+                vec![Effect {
+                    actor: actor.clone(),
+                    ops,
+                    kind: outcome_kind(summary, "", None, WorldDuration::secs(d)),
+                    visibility: Visibility::Perceivable,
+                    perceptions: vec![PerceptionDraft::full(
+                        actor.clone(),
+                        tn_core::Sense::Proprioception,
+                        you,
+                    )],
+                    call: None,
+                }],
+                WorldDuration::secs(d),
+            )
+        }
         Intent::Act { .. } | Intent::Use { .. } => Fast::NeedsRuling,
     }
 }

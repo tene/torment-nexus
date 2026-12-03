@@ -207,6 +207,17 @@ pub enum Intent {
         channel: EntityId,
         text: String,
     },
+    /// Make a pending development choice (design §11.2): pick options, or
+    /// spend points on them.
+    Choose {
+        choice: String,
+        #[serde(default)]
+        picks: Vec<String>,
+        #[serde(default)]
+        points: std::collections::BTreeMap<String, i64>,
+        #[serde(default)]
+        reasoning: String,
+    },
 }
 
 /// What wakes a waiting character before their time is up.
