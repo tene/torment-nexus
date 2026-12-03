@@ -25,6 +25,7 @@ use crate::describe::{look_around, name_of};
 use crate::mind::{LlmMind, Mind, MindConfig, SimError, TurnContext, TurnOutput};
 use crate::recognize;
 use crate::resolver::{Resolver, Submitted, failure, recent_line};
+use crate::timetravel;
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -250,6 +251,8 @@ pub struct Engine {
     /// When the director next looks, and its notes; loaded from the log.
     director_next: Option<WorldTime>,
     director_notes: String,
+    /// The branch being written; time travel moves the run to a new one.
+    branch_tx: tokio::sync::watch::Sender<BranchId>,
 }
 
 /// How the director's notes are marked in the log.
@@ -359,12 +362,23 @@ impl Engine {
             director: None,
             director_next: None,
             director_notes: String::new(),
+            branch_tx: tokio::sync::watch::Sender::new(branch),
         })
     }
 
     /// Every event the engine writes, as it writes it.
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.events.subscribe()
+    }
+
+    /// The branch the run is writing to. Time travel moves it to a new branch.
+    pub fn branch(&self) -> BranchId {
+        self.branch
+    }
+
+    /// Follows the branch the run is writing to, as time travel moves it.
+    pub fn follow_branch(&self) -> tokio::sync::watch::Receiver<BranchId> {
+        self.branch_tx.subscribe()
     }
 
     /// This run's id, the scope of its spending cap (`run:<id>`).
@@ -1568,6 +1582,513 @@ impl Engine {
     }
 
     /// Tell a character something from outside the story.
+    /// Deal with anyone who has died: a time traveller goes back instead, and
+    /// anyone else stops acting.
+    async fn handle_deaths(&mut self) -> Result<(), SimError> {
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let dead: Vec<EntityId> = self
+            .busy
+            .keys()
+            .filter(|c| state.get(c).is_some_and(timetravel::is_dead))
+            .cloned()
+            .collect();
+        for who in dead {
+            if let Some(to) = self.death_target(&state, &who).await? {
+                self.travel(&who, to, None, true).await?;
+                return Ok(());
+            }
+            tracing::info!(character = %who, "died");
+            self.busy.remove(&who);
+            self.waiting.remove(&who);
+        }
+        Ok(())
+    }
+
+    fn may_return(&self, e: &tn_core::Entity) -> bool {
+        let Some(tt) = &self.world.world.time_travel else {
+            return false;
+        };
+        timetravel::is_traveller(e)
+            && tt
+                .max_returns
+                .is_none_or(|m| timetravel::returns(e) < u64::from(m))
+    }
+
+    /// Where `who`, who has just died, goes instead, if anywhere.
+    async fn death_target(
+        &self,
+        state: &WorldState,
+        who: &EntityId,
+    ) -> Result<Option<timetravel::SavePoint>, SimError> {
+        let Some(tt) = &self.world.world.time_travel else {
+            return Ok(None);
+        };
+        let Some(e) = state.get(who) else {
+            return Ok(None);
+        };
+        if tt.on_death == tn_world::OnDeath::Off || !self.may_return(e) {
+            return Ok(None);
+        }
+        if tt.on_death == tn_world::OnDeath::LastSave
+            && let Some(s) = timetravel::saves(e).pop()
+        {
+            return Ok(Some(s));
+        }
+        let seq = self.start_seq(who).await?;
+        Ok(Some(timetravel::SavePoint {
+            id: "start".into(),
+            label: "the start".into(),
+            branch: self.branch,
+            seq,
+            time: self.time_at(self.branch, seq).await?,
+        }))
+    }
+
+    /// The start of the story for `who`: just after the world was imported, or
+    /// once they entered the story if they were built.
+    async fn start_seq(&self, who: &EntityId) -> Result<u64, SimError> {
+        let imported = self
+            .store
+            .events(
+                self.branch,
+                &EventQuery {
+                    limit: Some(2000),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .iter()
+            .take_while(|e| e.source == Source::Import)
+            .map(|e| e.seq)
+            .last()
+            .unwrap_or(0);
+        let building = |s: &WorldState| {
+            s.get(who)
+                .is_none_or(|e| crate::creation::building(e) || e.container.is_none())
+        };
+        if !building(&self.store.state_at(self.branch, imported).await?) {
+            return Ok(imported);
+        }
+        // Being built ends once, so find when by bisecting.
+        let (mut lo, mut hi) = (imported, self.store.head_seq(self.branch).await?);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if building(&self.store.state_at(self.branch, mid).await?) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        // Up to the entrance itself, so they arrive and are seen arriving.
+        let entered = self
+            .store
+            .events(
+                self.branch,
+                &EventQuery {
+                    after_seq: Some(hi),
+                    actor: Some(who.clone()),
+                    kind_tag: Some("outcome".into()),
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        Ok(entered.first().map(|e| e.seq).unwrap_or(hi))
+    }
+
+    async fn time_at(&self, branch: BranchId, seq: u64) -> Result<WorldTime, SimError> {
+        Ok(self
+            .store
+            .events(
+                branch,
+                &EventQuery {
+                    after_seq: Some(seq.saturating_sub(1)),
+                    up_to: Some(seq),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .first()
+            .map(|e| e.world_time)
+            .unwrap_or_else(|| self.world.start_time())
+            .max(self.world.start_time()))
+    }
+
+    /// Tell `who` privately how their attempt went.
+    async fn tell(
+        &self,
+        who: &EntityId,
+        text: &str,
+        cause: Option<EventId>,
+    ) -> Result<(), SimError> {
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let mut draft = EventDraft::new(
+            self.now,
+            EventKind::Outcome {
+                summary: format!("{}: {text}", name_of(&state, who)),
+                public_text: String::new(),
+                hidden_truth: None,
+                duration: None,
+            },
+            Visibility::private(who.clone()),
+        )
+        .by(who.clone());
+        if let Some(c) = cause {
+            draft = draft.caused_by(c);
+        }
+        self.write(
+            draft,
+            vec![PerceptionDraft::full(
+                who.clone(),
+                tn_core::Sense::Magic,
+                text,
+            )],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Make a save point for `who` at this moment.
+    async fn save_point(
+        &mut self,
+        who: &EntityId,
+        label: &str,
+        cause: EventId,
+    ) -> Result<(), SimError> {
+        let (head, state) = self.store.head_state(self.branch).await?;
+        let Some(e) = state.get(who).filter(|e| timetravel::slots(e) > 0) else {
+            return self
+                .tell(
+                    who,
+                    "Nothing happens: you have no power over time.",
+                    Some(cause),
+                )
+                .await;
+        };
+        let ops = timetravel::add_save(e, label, self.branch, head, self.now);
+        self.write(
+            EventDraft::new(self.now, EventKind::StateChange(ops), Visibility::System)
+                .by(who.clone())
+                .caused_by(cause),
+            vec![],
+        )
+        .await?;
+        let (_, after) = self.store.head_state(self.branch).await?;
+        let s = after
+            .get(who)
+            .and_then(|e| timetravel::saves(e).pop())
+            .expect("just saved");
+        self.tell(
+            who,
+            &format!(
+                "You fix this moment in your mind: save point [{}] {}.",
+                s.id, s.label
+            ),
+            Some(cause),
+        )
+        .await
+    }
+
+    /// Send `who` back to their save point `save`. False if they can't go.
+    async fn return_to(
+        &mut self,
+        who: &EntityId,
+        save: &str,
+        cause: EventId,
+    ) -> Result<bool, SimError> {
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let Some(e) = state.get(who) else {
+            return Ok(false);
+        };
+        let Some(to) = timetravel::saves(e).into_iter().find(|s| s.id == save) else {
+            self.tell(
+                who,
+                &format!(
+                    "You reach for save point {save}, but there is no such moment to return to."
+                ),
+                Some(cause),
+            )
+            .await?;
+            return Ok(false);
+        };
+        if !self.may_return(e) {
+            self.tell(
+                who,
+                "You reach back through time, but it no longer yields to you.",
+                Some(cause),
+            )
+            .await?;
+            return Ok(false);
+        }
+        self.travel(who, to, Some(cause), false).await?;
+        Ok(true)
+    }
+
+    /// Fork the world at `to` and carry on there, with `who` remembering the
+    /// timeline they left. The old branch is paused, with a note saying where
+    /// the story went.
+    async fn travel(
+        &mut self,
+        who: &EntityId,
+        to: timetravel::SavePoint,
+        cause: Option<EventId>,
+        died: bool,
+    ) -> Result<(), SimError> {
+        let tt = self.world.world.time_travel.clone().unwrap_or_default();
+        let old = self.branch;
+        let (_, old_state) = self.store.head_state(old).await?;
+        let me = old_state.get(who).cloned().ok_or_else(|| SimError::Mind {
+            character: who.clone(),
+            message: "a time traveller who doesn't exist".into(),
+        })?;
+        let left_at = self.now;
+        let label = if died {
+            format!("{} wakes at {} after dying", me.name, to.label)
+        } else {
+            format!("{} returns to {}", me.name, to.label)
+        };
+        tracing::info!(character = %who, to = %to.label, "time travel");
+
+        // What they remember of the timeline they leave, from their own view.
+        let p = self.store.perspective(old, who.clone(), None).await?;
+        let (entries, mem) = crate::memory::load(&p).await?;
+        let last: Vec<String> = entries
+            .iter()
+            .rev()
+            .take(15)
+            .map(|e| e.text.clone())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+
+        let new = self.store.fork(to.branch, to.seq, &label).await?;
+        self.branch = new.id;
+        self.now = to.time;
+        self.meta(MetaEvent::BranchCreated {
+            label: label.clone(),
+        })
+        .await?;
+
+        if tt.keep_places {
+            let mut generated = Vec::new();
+            for tag in ["state_change", "lore_fact"] {
+                generated.extend(
+                    self.store
+                        .events(
+                            old,
+                            &EventQuery {
+                                kind_tag: Some(tag.into()),
+                                ..Default::default()
+                            },
+                        )
+                        .await?
+                        .into_iter()
+                        .filter(|e| matches!(e.source, Source::Worldbuilder { .. })),
+                );
+            }
+            generated.sort_by_key(|e| e.seq);
+            let (_, state) = self.store.head_state(self.branch).await?;
+            let (ops, lore) = timetravel::replay_places(&generated, &state);
+            if !ops.is_empty() {
+                self.write(
+                    EventDraft::new(self.now, EventKind::StateChange(ops), Visibility::System)
+                        .source(Source::Worldbuilder { call: None }),
+                    vec![],
+                )
+                .await?;
+            }
+            let known: std::collections::BTreeSet<String> = self
+                .store
+                .events(
+                    self.branch,
+                    &EventQuery {
+                        kind_tag: Some("lore_fact".into()),
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .into_iter()
+                .filter_map(|e| match e.kind {
+                    EventKind::LoreFact(f) => Some(f.text),
+                    _ => None,
+                })
+                .collect();
+            let (_, state) = self.store.head_state(self.branch).await?;
+            for f in lore {
+                if known.contains(&f.text)
+                    || f.location.as_ref().is_some_and(|l| state.get(l).is_none())
+                {
+                    continue;
+                }
+                let mut draft = EventDraft::new(
+                    self.now,
+                    EventKind::LoreFact(f.clone()),
+                    Visibility::Referee,
+                )
+                .source(Source::Worldbuilder { call: None });
+                if let Some(l) = f.location {
+                    draft = draft.at(l);
+                }
+                self.write(draft, vec![]).await?;
+            }
+        }
+
+        // What carries over: save points, the count of returns, and progress if
+        // the world keeps it.
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let now_me = state.get(who).cloned();
+        let mut carry = Vec::new();
+        let mut keys = vec![
+            timetravel::SAVES,
+            timetravel::SAVES_MADE,
+            timetravel::TIME_TRAVEL,
+        ];
+        if tt.keep_progress {
+            keys.extend(timetravel::PROGRESS);
+        }
+        for k in keys {
+            let v = me.props.get(k).cloned().unwrap_or(serde_json::Value::Null);
+            if now_me
+                .as_ref()
+                .and_then(|e| e.props.get(k))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null)
+                != v
+            {
+                carry.push(tn_core::StateOp::SetProp {
+                    entity: who.clone(),
+                    key: k.into(),
+                    value: v,
+                });
+            }
+        }
+        carry.push(tn_core::StateOp::SetProp {
+            entity: who.clone(),
+            key: timetravel::RETURNS.into(),
+            value: serde_json::json!(timetravel::returns(&me) + 1),
+        });
+        if now_me.is_some() {
+            self.write(
+                EventDraft::new(self.now, EventKind::StateChange(carry), Visibility::System)
+                    .by(who.clone()),
+                vec![],
+            )
+            .await?;
+        }
+
+        // They remember.
+        for m in &mem.durable {
+            self.write(
+                EventDraft::new(
+                    self.now,
+                    EventKind::Memory {
+                        text: format!(
+                            "From a timeline that never happened: {}",
+                            m.text
+                                .trim_start_matches("(A memory: ")
+                                .trim_end_matches(')')
+                        ),
+                        through_seq: 0,
+                        summary: false,
+                    },
+                    Visibility::private(who.clone()),
+                )
+                .by(who.clone()),
+                vec![],
+            )
+            .await?;
+        }
+        let mut text = if died {
+            format!(
+                "You died, at {left_at}. And then you are here again, alive, at {} ({}), as if none of it had happened. \
+                 Nobody else remembers what you remember.",
+                to.label, self.now
+            )
+        } else {
+            format!(
+                "The world folds back to your save point, {} ({}). Everything since then is undone for everyone but you: \
+                 you remember the timeline you left, at {left_at}, and nobody else does.",
+                to.label, self.now
+            )
+        };
+        if let Some(s) = &mem.summary {
+            text.push_str(&format!("\n\nWhat you remember of it: {s}"));
+        }
+        if !last.is_empty() {
+            text.push_str(&format!(
+                "\n\nThe last things you remember from it:\n{}",
+                last.join("\n")
+            ));
+        }
+        let mut draft = EventDraft::new(
+            self.now,
+            EventKind::Outcome {
+                summary: format!("{label} (from {left_at})"),
+                public_text: String::new(),
+                hidden_truth: None,
+                duration: None,
+            },
+            Visibility::private(who.clone()),
+        )
+        .by(who.clone());
+        if let Some(l) = state.location_of(who) {
+            draft = draft.at(l.clone());
+        }
+        self.write(
+            draft,
+            vec![PerceptionDraft::full(
+                who.clone(),
+                tn_core::Sense::Magic,
+                text,
+            )],
+        )
+        .await?;
+
+        // The old timeline waits, paused, with a pointer to where it went.
+        let mut note = EventDraft::new(
+            left_at,
+            EventKind::Meta(MetaEvent::Comment {
+                text: format!(
+                    "Time travel: {label}. The story continues on branch {}.",
+                    new.id
+                ),
+            }),
+            Visibility::System,
+        );
+        if let Some(c) = cause {
+            note = note.caused_by(c);
+        }
+        self.store.append(old, note, vec![]).await?;
+        self.store.set_paused(old, true).await?;
+
+        // Everyone starts again from here.
+        for h in self.prefetched.values() {
+            h.abort();
+        }
+        self.prefetched.clear();
+        self.busy = self
+            .minds
+            .keys()
+            .filter(|k| {
+                state
+                    .get(k)
+                    .is_some_and(|e| !timetravel::is_dead(e) && !crate::creation::building(e))
+            })
+            .map(|k| (k.clone(), self.now))
+            .collect();
+        self.last_seen.clear();
+        self.waiting.clear();
+        self.fired.clear();
+        self.deeds.clear();
+        self.beats_since_judged = 0;
+        self.ended = None;
+        self.director_next = None;
+        self.director_notes.clear();
+        self.branch_tx.send_replace(new.id);
+        Ok(())
+    }
+
     async fn whisper(
         &mut self,
         to: &EntityId,
@@ -1640,6 +2161,7 @@ impl Engine {
 
     /// Run one beat. Returns a reason when the run should stop.
     pub async fn step(&mut self) -> Result<Option<StopReason>, SimError> {
+        self.handle_deaths().await?;
         self.fire_setters().await?;
         self.fire_rewards().await?;
         if let Some(reason) = self.ended.take() {
@@ -1750,6 +2272,7 @@ impl Engine {
 
         let mut by_location: BTreeMap<EntityId, Vec<(Submitted, EventId)>> = BTreeMap::new();
         let mut budget_stop = None;
+        let mut going_back = None;
         for turn in turns {
             let (who, up_to, out) = turn?;
             self.last_seen.insert(who.clone(), up_to);
@@ -1771,6 +2294,19 @@ impl Engine {
             };
             let loc = state.location_of(&who).cloned();
             let intent_ev = self.write_turn(&who, loc.as_ref(), out.clone()).await?;
+            match &out.intent {
+                tn_core::Intent::SavePoint { label } => {
+                    self.save_point(&who, label, intent_ev).await?;
+                    self.busy.insert(who, self.now + WorldDuration::secs(5));
+                    continue;
+                }
+                tn_core::Intent::Return { save } => {
+                    going_back = Some((who.clone(), save.clone(), intent_ev));
+                    self.busy.insert(who, self.now + WorldDuration::secs(5));
+                    continue;
+                }
+                _ => {}
+            }
             match loc {
                 Some(l) => by_location.entry(l).or_default().push((
                     Submitted {
@@ -1791,6 +2327,12 @@ impl Engine {
             })
             .await?;
             return Ok(Some(StopReason::Budget(reason)));
+        }
+        // Going back undoes this beat for everyone else.
+        if let Some((who, save, cause)) = going_back
+            && self.return_to(&who, &save, cause).await?
+        {
+            return Ok(None);
         }
 
         for (loc, group) in by_location {

@@ -687,4 +687,204 @@ description = "An old keeper."
             "{html}"
         );
     }
+
+    #[tokio::test]
+    async fn branching_forks_edits_and_levers() {
+        let store = Store::open_in_memory().await.unwrap();
+        let (_, b) = tn_world::import(&store, &tn_world::WorldFile::parse(ISLAND).unwrap())
+            .await
+            .unwrap();
+        let t = WorldTime::EPOCH;
+        let speech = store
+            .append(
+                b.id,
+                EventDraft::new(
+                    t,
+                    EventKind::Speech {
+                        speaker: "keeper".into(),
+                        text: "Storm's coming.".into(),
+                        volume: Volume::Normal,
+                        to: None,
+                    },
+                    Visibility::Perceivable,
+                )
+                .by("keeper")
+                .at("rock"),
+                vec![PerceptionDraft::full(
+                    "keeper",
+                    Sense::Sound,
+                    "You say: \"Storm's coming.\"",
+                )],
+            )
+            .await
+            .unwrap();
+        let app = app(App::new(store.clone(), None, Some("sesame".into())));
+        let location = |h: &HeaderMapOut| h[header::LOCATION].to_str().unwrap().to_owned();
+        let branch_of = |loc: &str| -> BranchId {
+            loc.trim_start_matches("/b/")
+                .split('?')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+
+        // Readers see the lineage, not the controls.
+        let (_, page) = get_text(&app, &format!("/e/{}", speech.id)).await;
+        assert!(!page.contains("Branch from here"));
+        let (_, log) = get_text(&app, &format!("/b/{}", b.id)).await;
+        assert!(log.contains("The original timeline") && !log.contains("Branch controls"));
+
+        let cookie = signed_in(&app).await;
+        let (_, _, page) = send(
+            &app,
+            Request::get(format!("/e/{}", speech.id))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert!(page.contains("Fork just before it") && page.contains("Edit what was said"));
+
+        // Edit what the keeper said, on a new branch.
+        let (_, h, _) = send(
+            &app,
+            form(
+                &format!("/e/{}/edit", speech.id),
+                &cookie,
+                "text=Fair+weather+today.&label=Calm&note=kinder",
+            ),
+        )
+        .await;
+        let calm = branch_of(&location(&h));
+        assert_eq!(store.branch(calm).await.unwrap().fork_seq, speech.seq - 1);
+        let said = |branch: BranchId| {
+            let store = store.clone();
+            async move {
+                store
+                    .events(branch, &EventQuery::default())
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|e| match e.kind {
+                        EventKind::Speech { text, .. } => Some(text),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(said(calm).await, ["Fair weather today."]);
+        assert_eq!(
+            said(b.id).await,
+            ["Storm's coming."],
+            "the original is untouched"
+        );
+        let p = store
+            .perspective(calm, "keeper".into(), None)
+            .await
+            .unwrap();
+        let heard: Vec<String> = p
+            .perceptions(0)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.text)
+            .collect();
+        assert_eq!(heard, ["You say: \"Fair weather today.\""]);
+        let calm_events = store.events(calm, &EventQuery::default()).await.unwrap();
+        assert!(calm_events.iter().any(|e| matches!(&e.kind,
+            EventKind::Meta(MetaEvent::HumanEdit { replaced, note }) if *replaced == speech.id && note == "kinder")));
+
+        // Inject thunder on a fresh branch: the keeper there perceives it.
+        let (_, h, _) = send(
+            &app,
+            form(
+                &format!("/b/{}/lever", b.id),
+                &cookie,
+                "op=inject&target=rock&text=Thunder+rolls.&fork=1",
+            ),
+        )
+        .await;
+        let thunder = branch_of(&location(&h));
+        assert_ne!(thunder, b.id);
+        let p = store
+            .perspective(thunder, "keeper".into(), None)
+            .await
+            .unwrap();
+        assert!(
+            p.perceptions(0)
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.text == "Thunder rolls.")
+        );
+        let p = store
+            .perspective(b.id, "keeper".into(), None)
+            .await
+            .unwrap();
+        assert!(
+            !p.perceptions(0)
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.text == "Thunder rolls.")
+        );
+
+        // A whisper and a goal, in place.
+        for body in [
+            "op=whisper&target=keeper&text=Look+east.",
+            "op=goal&target=keeper&text=Light+the+lamp.",
+        ] {
+            let (_, h, page) = send(&app, form(&format!("/b/{}/lever", b.id), &cookie, body)).await;
+            assert_eq!(location(&h), format!("/b/{}", b.id), "{page}");
+        }
+        let (_, state) = store.head_state(b.id).await.unwrap();
+        assert!(
+            state
+                .get(&"keeper".into())
+                .unwrap()
+                .prop_str("goals")
+                .unwrap()
+                .ends_with("Light the lamp.")
+        );
+
+        // Rename and pause; fork at an event number.
+        send(
+            &app,
+            form(
+                &format!("/b/{}/settings", b.id),
+                &cookie,
+                "op=rename&label=Main+line",
+            ),
+        )
+        .await;
+        send(
+            &app,
+            form(&format!("/b/{}/settings", b.id), &cookie, "op=pause"),
+        )
+        .await;
+        let main = store.branch(b.id).await.unwrap();
+        assert_eq!(main.label, "Main line");
+        assert!(main.paused);
+        let (_, h, _) = send(
+            &app,
+            form(
+                &format!("/b/{}/fork", b.id),
+                &cookie,
+                &format!("seq={}&label=Rewound", speech.seq - 1),
+            ),
+        )
+        .await;
+        let rewound = branch_of(&location(&h));
+        assert!(said(rewound).await.is_empty());
+
+        // The index shows the tree.
+        let (_, index) = get_text(&app, "/").await;
+        for label in ["Main line", "Calm", "Rewound", "Injected: Thunder rolls."] {
+            assert!(index.contains(label), "{label}: {index}");
+        }
+        assert!(index.contains("paused") && index.contains("forked at #"));
+        let (_, log) = get_text(&app, &format!("/b/{calm}")).await;
+        assert!(log.contains("Forked from") && log.contains("Main line"));
+    }
 }

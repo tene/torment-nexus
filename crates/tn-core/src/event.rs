@@ -218,6 +218,15 @@ pub enum Intent {
         #[serde(default)]
         reasoning: String,
     },
+    /// Make a save point to come back to (time travellers only).
+    SavePoint {
+        #[serde(default)]
+        label: String,
+    },
+    /// Go back in time to a save point (time travellers only).
+    Return {
+        save: String,
+    },
 }
 
 /// What wakes a waiting character before their time is up.

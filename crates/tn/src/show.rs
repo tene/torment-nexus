@@ -116,6 +116,8 @@ fn intent_text(i: &Intent, n: &Names) -> String {
             points,
             ..
         } => format!("choose {choice}: {}", choice_picks(picks, points)),
+        Intent::SavePoint { label } => format!("make a save point: {label}"),
+        Intent::Return { save } => format!("return to save point {save}"),
     }
 }
 

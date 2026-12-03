@@ -82,6 +82,16 @@ changing the world out of sight; and an optional director (`[world] director`)
 watches the whole story and nudges it with the same levers you have, every
 nudge marked in the log. The Merchants' Guild in The Amulet is a faction.
 
+Branches: the index shows each world's branches as a tree. Signed in, any
+event's page can fork the story just before or after it, or edit what was
+said or what happened into a new branch; each branch's page can fork, rename,
+pause or resume it, and inject an event at a place, whisper to a character or
+give them a goal, in place or on a new branch (`tn fork` and `tn pause` do the
+same from the command line). With `[world.time_travel]`, a character who would
+die wakes at the start of the story, or their last save point, remembering
+what happened; the world forks there, the old timeline is paused, and the
+places explored in it are kept. In Lantern Reach, Maren is a time traveller.
+
 `tn run` and `tn story --render` require `--max-usd`. Narration style (person, tense,
 interiority, a style guide) and your own content profile live under `[story]` in
 `torment.toml`; the world's `tone` is its content profile.

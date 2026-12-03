@@ -46,6 +46,13 @@ fn running(app: &App, branch: BranchId) -> Option<Run> {
         .cloned()
 }
 
+/// Ask a run on `branch`, if any, to stop after its beat.
+pub(crate) fn stop(app: &App, branch: BranchId) {
+    if let Some(r) = running(app, branch) {
+        r.stop.store(true, Ordering::SeqCst);
+    }
+}
+
 /// The controls shown on a branch's log page, for someone signed in.
 pub(crate) async fn panel(app: &App, headers: &HeaderMap, b: &Branch) -> WebResult<String> {
     if !app.signed_in(headers) {
@@ -82,7 +89,8 @@ pub(crate) async fn panel(app: &App, headers: &HeaderMap, b: &Branch) -> WebResu
     } else if app.gateway.is_none() {
         "<span class=muted>No model is configured, so runs can't start here.</span>".into()
     } else if b.paused {
-        "<span class=muted>This branch is paused for budget.</span>".into()
+        "<span class=muted>This branch is paused; resume it under branch controls to run it.</span>"
+            .into()
     } else {
         format!(
             "<form method=post action='/b/{id}/run' class=actions style='margin:0'>\
@@ -154,8 +162,31 @@ async fn start(
         },
     );
     let runs = app.runs.clone();
+    // Time travel moves the run to a new branch; its controls move with it.
+    let mut moved = engine.follow_branch();
+    let follow = {
+        let runs = runs.clone();
+        let run = runs.lock().unwrap().get(&id).cloned();
+        tokio::spawn(async move {
+            let mut from = id;
+            while moved.changed().await.is_ok() {
+                let to = *moved.borrow_and_update();
+                let mut all = runs.lock().unwrap();
+                if let Some(r) = all.get_mut(&from) {
+                    r.ended = Some(format!("time travel: the run continues on branch {to}"));
+                }
+                if let Some(r) = &run {
+                    all.insert(to, r.clone());
+                }
+                from = to;
+            }
+        })
+    };
     tokio::spawn(async move {
         let result = engine.run_while(&stop).await;
+        let id = engine.branch();
+        drop(engine);
+        let _ = follow.await;
         let ended = match result {
             Ok(reason) => describe(&reason),
             Err(e) => format!("error: {e}"),

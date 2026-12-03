@@ -541,6 +541,10 @@ fn fast_path_with(
                 WorldDuration::secs(d),
             )
         }
+        // The engine handles these for time travellers before resolution.
+        Intent::SavePoint { .. } | Intent::Return { .. } => {
+            fail("Nothing happens: you have no power over time.".into())
+        }
         Intent::Act { .. } | Intent::Use { .. } => Fast::NeedsRuling,
     }
 }
@@ -1230,7 +1234,7 @@ impl Resolver {
              - Failure and partial success are normal. Prefer outcomes that keep the story moving (\"yes, but\" or \"no, and\").\n\
              - Attempts listed together happen at the same moment; rule them together.\n\
              - {improvise}\n\
-             - Change the world only through state_changes, using ids that exist. Opening a container: set_prop closed=false. Unlocking: set_prop locked=false. Revealing something hidden: set_prop hidden=null. Picking something up: move_to the character.\n\
+             - Change the world only through state_changes, using ids that exist. Opening a container: set_prop closed=false. Unlocking: set_prop locked=false. Revealing something hidden: set_prop hidden=null. Picking something up: move_to the character. Someone dies: set_prop dead=true on them (only for death, not for being hurt or knocked out).\n\
              - Do not invent major new places or people. Stay consistent with the established facts and recent events; do not contradict them.\n\
              - actor_text is addressed to the actor in the second person (\"You...\"). public_text is plain third person about the actor. observers text is addressed to that observer in the second person.\n\
              - Describe only what each person can perceive. Never decide how anyone other than the actor feels, reacts, speaks or what they do: each character decides that on their own turn.\n\

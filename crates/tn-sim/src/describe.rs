@@ -196,8 +196,13 @@ pub fn look_around(state: &WorldState, observer: &EntityId) -> String {
         .filter(|c| &c.id != observer && crate::visibility::sees(state, observer, &c.id))
         .map(|c| {
             format!(
-                "{}: {}",
+                "{}{}: {}",
                 recognize::label(state, observer, c),
+                if crate::timetravel::is_dead(c) {
+                    " (dead)"
+                } else {
+                    ""
+                },
                 description(c)
             )
         })

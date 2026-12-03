@@ -364,6 +364,15 @@ impl Store {
         Ok(())
     }
 
+    pub async fn rename_branch(&self, id: BranchId, label: &str) -> Result<()> {
+        sqlx::query("UPDATE branches SET label = ? WHERE id = ?")
+            .bind(label)
+            .bind(id.to_string())
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
     /// The branch and its ancestors, nearest first, with each one's visible bound.
     pub(crate) async fn lineage(&self, id: BranchId) -> Result<Vec<Segment>> {
         let mut out = vec![Segment {

@@ -16,6 +16,7 @@ pub mod mind;
 pub mod perceive;
 pub mod recognize;
 pub mod resolver;
+pub mod timetravel;
 pub mod visibility;
 pub mod watchers;
 pub mod wiki;
