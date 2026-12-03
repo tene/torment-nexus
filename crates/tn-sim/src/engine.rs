@@ -130,6 +130,18 @@ pub async fn launch(
         ctx.clone(),
     );
     let judge = crate::watchers::Judge::new(gateway.clone(), ctx.clone());
+    let director = crate::director::Director::new(
+        gateway.clone(),
+        wf.world.rules.clone(),
+        wf.world.tone.clone(),
+        ctx.clone(),
+    );
+    let factions = crate::factions::Factions::new(
+        gateway.clone(),
+        wf.world.rules.clone(),
+        wf.world.tone.clone(),
+        ctx.clone(),
+    );
     let cartographer = crate::cartographer::Cartographer::new(
         gateway.clone(),
         wf.world.rules.clone(),
@@ -148,7 +160,9 @@ pub async fn launch(
             mind_for: Box::new(mind_for),
             cartographer: Some(cartographer),
         })
-        .with_judge(judge))
+        .with_judge(judge)
+        .with_factions(factions)
+        .with_director(director))
 }
 
 /// Makes minds for people created mid-story: NPC minds unless their `mind`
@@ -229,7 +243,17 @@ pub struct Engine {
     beats_since_judged: u32,
     /// A judged watcher ended the scenario.
     ended: Option<String>,
+    /// Plays factions' offscreen turns, if set.
+    factions: Option<crate::factions::Factions>,
+    /// Plans the story, if set and the world's intensity isn't off.
+    director: Option<crate::director::Director>,
+    /// When the director next looks, and its notes; loaded from the log.
+    director_next: Option<WorldTime>,
+    director_notes: String,
 }
+
+/// How the director's notes are marked in the log.
+const DIRECTOR_NOTES: &str = "Director's notes: ";
 
 type Prefetch = Result<Result<crate::worldbuild::Built, String>, LlmError>;
 
@@ -265,6 +289,16 @@ impl Engine {
     /// Judge deeds against watchers with a `judge` question.
     pub fn with_judge(mut self, judge: crate::watchers::Judge) -> Self {
         self.judge = Some(judge);
+        self
+    }
+
+    pub fn with_director(mut self, director: crate::director::Director) -> Self {
+        self.director = Some(director);
+        self
+    }
+
+    pub fn with_factions(mut self, factions: crate::factions::Factions) -> Self {
+        self.factions = Some(factions);
         self
     }
 
@@ -321,6 +355,10 @@ impl Engine {
             deeds: Vec::new(),
             beats_since_judged: 0,
             ended: None,
+            factions: None,
+            director: None,
+            director_next: None,
+            director_notes: String::new(),
         })
     }
 
@@ -629,6 +667,563 @@ impl Engine {
             for _ in was..reached {
                 self.offer_choice(who, &c).await?;
             }
+        }
+        Ok(())
+    }
+
+    /// Give every faction that is due its offscreen turn (design §12.1).
+    async fn tick_factions(&mut self) -> Result<(), SimError> {
+        use crate::factions;
+        let Some(fx) = self.factions.clone() else {
+            return Ok(());
+        };
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let due: Vec<tn_core::Entity> = state
+            .entities
+            .values()
+            .filter(|e| e.kind == EntityKind::Faction && factions::due(e, self.now))
+            .cloned()
+            .collect();
+        if due.is_empty() {
+            return Ok(());
+        }
+        let (places, regions) = factions::places(&state);
+        for f in due {
+            let mut seen = f
+                .props
+                .get(factions::SEEN)
+                .and_then(serde_json::Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let mut members = Vec::new();
+            let mut reports = Vec::new();
+            for m in factions::members(&f) {
+                let Some(me) = state.get(&m) else {
+                    continue;
+                };
+                members.push(match state.location_of(&m) {
+                    Some(l) => format!("{} [{}], at {}", me.name, m, name_of(&state, l)),
+                    None => format!("{} [{}]", me.name, m),
+                });
+                let after = seen
+                    .get(m.as_str())
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let p = self.store.perspective(self.branch, m.clone(), None).await?;
+                let got = p.perceptions(after).await?;
+                if let Some(last) = got.last() {
+                    seen.insert(m.to_string(), serde_json::json!(last.seq));
+                }
+                reports.extend(factions::recent_reports(
+                    &me.name,
+                    got.into_iter()
+                        .map(|p| p.text)
+                        .filter(|t| !t.starts_with(&format!("Word from {}:", f.name)))
+                        .collect(),
+                ));
+            }
+            let recent: Vec<String> = self
+                .store
+                .events(
+                    self.branch,
+                    &EventQuery {
+                        actor: Some(f.id.clone()),
+                        kind_tag: Some("lore_fact".into()),
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .into_iter()
+                .filter_map(|e| match e.kind {
+                    EventKind::LoreFact(l) => Some(format!("[{}] {}", e.world_time, l.text)),
+                    _ => None,
+                })
+                .collect();
+            let recent = recent[recent.len().saturating_sub(8)..].to_vec();
+            let view = factions::View {
+                faction: f.clone(),
+                now: self.now,
+                members,
+                reports,
+                places: places.clone(),
+                regions: regions.clone(),
+                recent,
+            };
+            let turn = fx.turn(&view).await?.checked(&state, &f);
+            self.apply_faction_turn(&f, turn, seen).await?;
+        }
+        Ok(())
+    }
+
+    async fn apply_faction_turn(
+        &mut self,
+        f: &tn_core::Entity,
+        turn: crate::factions::Turn,
+        seen: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), SimError> {
+        use crate::factions;
+        let source = Source::Faction {
+            faction: f.id.clone(),
+            call: turn.call,
+        };
+        let every = f
+            .props
+            .get("every_secs")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(86_400)
+            .max(60);
+        let set = |key: &str, value: serde_json::Value| tn_core::StateOp::SetProp {
+            entity: f.id.clone(),
+            key: key.into(),
+            value,
+        };
+        let mut ops = vec![
+            set("plan", serde_json::json!(turn.plan)),
+            set(
+                factions::NEXT_TICK,
+                serde_json::json!((self.now + WorldDuration::secs(every)).0),
+            ),
+            set(factions::SEEN, serde_json::Value::Object(seen)),
+        ];
+        if let Some(r) = &turn.resources {
+            ops.push(set("resources", serde_json::json!(r)));
+        }
+        self.write(
+            EventDraft::new(self.now, EventKind::StateChange(ops), Visibility::System)
+                .by(f.id.clone())
+                .source(source.clone()),
+            vec![],
+        )
+        .await?;
+        for e in turn.events {
+            let mut d = EventDraft::new(
+                self.now,
+                EventKind::LoreFact(tn_core::LoreFact {
+                    text: e.summary,
+                    subjects: vec![f.id.clone()],
+                    location: e.location.clone(),
+                    region: e.region,
+                    tags: vec!["offscreen".into(), f.id.to_string()],
+                }),
+                Visibility::Referee,
+            )
+            .by(f.id.clone())
+            .source(source.clone());
+            if let Some(l) = e.location {
+                d = d.at(l);
+            }
+            self.write(d, vec![]).await?;
+        }
+        let (_, state) = self.store.head_state(self.branch).await?;
+        for (m, text) in turn.orders {
+            let p = vec![PerceptionDraft::full(
+                m.clone(),
+                tn_core::Sense::Message,
+                format!("Word from {}: {text}", f.name),
+            )];
+            self.wake(&p, &[], &state);
+            self.write(
+                EventDraft::new(
+                    self.now,
+                    EventKind::Outcome {
+                        summary: format!(
+                            "{} sends word to {}: {text}",
+                            f.name,
+                            name_of(&state, &m)
+                        ),
+                        public_text: String::new(),
+                        hidden_truth: None,
+                        duration: None,
+                    },
+                    Visibility::Targeted {
+                        audience: vec![m.clone()],
+                    },
+                )
+                .by(f.id.clone())
+                .source(source.clone()),
+                p,
+            )
+            .await?;
+        }
+        for sp in turn.spawn {
+            let mut extra = tn_core::Props::new();
+            extra.insert("faction".into(), serde_json::json!(f.id));
+            self.add_person(
+                &sp.name,
+                &sp.description,
+                &sp.sheet,
+                &sp.goals,
+                &sp.location,
+                extra,
+                &format!("{} arrives, sent by {}", sp.name, f.name),
+                source.clone(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Put a new person with a mind at `location`, and let those there see
+    /// them arrive.
+    #[allow(clippy::too_many_arguments)]
+    async fn add_person(
+        &mut self,
+        name: &str,
+        description: &str,
+        sheet: &str,
+        goals: &str,
+        location: &EntityId,
+        extra: tn_core::Props,
+        summary: &str,
+        source: Source,
+    ) -> Result<EntityId, SimError> {
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let id = crate::worldbuild::fresh_id(&state, &[], name);
+        let mut props = extra;
+        props.insert("description".into(), serde_json::json!(description));
+        props.insert("sheet".into(), serde_json::json!(sheet));
+        props.insert("goals".into(), serde_json::json!(goals));
+        props.insert("mind".into(), serde_json::json!("npc"));
+        let ops = vec![tn_core::StateOp::Create {
+            id: id.clone(),
+            kind: EntityKind::Character,
+            name: name.to_owned(),
+            container: Some(location.clone()),
+            props,
+        }];
+        self.write(
+            EventDraft::new(self.now, EventKind::StateChange(ops), Visibility::System)
+                .at(location.clone())
+                .by(id.clone())
+                .source(source.clone()),
+            vec![],
+        )
+        .await?;
+        let (_, after) = self.store.head_state(self.branch).await?;
+        if let (Some(g), Some(e)) = (&self.growth, after.get(&id)) {
+            let mind = (g.mind_for)(e);
+            self.minds.insert(id.clone(), mind);
+            self.busy
+                .insert(id.clone(), self.now + WorldDuration::secs(5));
+        }
+        let perceptions = crate::perceive::entrance(&after, &id, "");
+        self.wake(&perceptions, &[&id], &after);
+        self.write(
+            EventDraft::new(
+                self.now,
+                EventKind::Outcome {
+                    summary: summary.to_owned(),
+                    public_text: String::new(),
+                    hidden_truth: None,
+                    duration: None,
+                },
+                Visibility::Perceivable,
+            )
+            .at(location.clone())
+            .by(id.clone())
+            .source(source),
+            perceptions,
+        )
+        .await?;
+        Ok(id)
+    }
+
+    /// Let the director look at the world and pull its levers, if it's time
+    /// (design §12.2).
+    async fn direct(&mut self) -> Result<(), SimError> {
+        use crate::director::{Action, View};
+        let Some(d) = self.director.clone() else {
+            return Ok(());
+        };
+        let Some((hours, max_actions)) = self.world.world.director.cadence() else {
+            return Ok(());
+        };
+        let period = WorldDuration::secs((hours * 3600.0).round() as i64);
+        if self.director_next.is_none() {
+            // Pick up where an earlier run left off.
+            let mut last = None;
+            for e in self
+                .store
+                .events(
+                    self.branch,
+                    &EventQuery {
+                        kind_tag: Some("meta".into()),
+                        ..Default::default()
+                    },
+                )
+                .await?
+            {
+                if let (Source::Director { .. }, EventKind::Meta(MetaEvent::Comment { text })) =
+                    (&e.source, &e.kind)
+                    && let Some(n) = text.strip_prefix(DIRECTOR_NOTES)
+                {
+                    last = Some(e.world_time);
+                    self.director_notes = n.trim().to_owned();
+                }
+            }
+            self.director_next = Some(last.unwrap_or(self.world.start_time()) + period);
+        }
+        if self.director_next.is_some_and(|t| self.now < t) {
+            return Ok(());
+        }
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let place = |id: Option<&EntityId>| {
+            id.map(|l| name_of(&state, l))
+                .unwrap_or_else(|| "nowhere yet".into())
+        };
+        let mut characters = Vec::new();
+        for c in state
+            .entities
+            .values()
+            .filter(|e| e.kind == EntityKind::Character)
+        {
+            if crate::creation::building(c) {
+                continue;
+            }
+            let mut line = format!(
+                "{} [{}], at {}{}.\n  Goals: {}",
+                c.name,
+                c.id,
+                place(state.location_of(&c.id)),
+                if self.minds.contains_key(&c.id) {
+                    ""
+                } else {
+                    " (doesn't act)"
+                },
+                c.prop_str("goals").unwrap_or("").trim().replace('\n', " ")
+            );
+            let quests = crate::watchers::quest_lines(c);
+            if !quests.is_empty() {
+                line.push_str(&format!(
+                    "\n  Quests: {}",
+                    quests.join("; ").replace('\n', " ")
+                ));
+            }
+            characters.push(line);
+        }
+        let head = self.store.head_seq(self.branch).await?;
+        let recent: Vec<String> = self
+            .store
+            .events(
+                self.branch,
+                &EventQuery {
+                    after_seq: Some(head.saturating_sub(400)),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .iter()
+            .filter_map(|e| {
+                let line = crate::resolver::recent_line(&e.kind, &state)?;
+                Some(format!(
+                    "[{}] at {}: {line}",
+                    e.world_time,
+                    place(e.location.as_ref())
+                ))
+            })
+            .collect();
+        let recent = recent[recent.len().saturating_sub(40)..].to_vec();
+        let factions = state
+            .entities
+            .values()
+            .filter(|e| e.kind == EntityKind::Faction)
+            .map(|f| {
+                format!(
+                    "{} [{}]: wants {}; plan: {}",
+                    f.name,
+                    f.id,
+                    f.prop_str("goals").unwrap_or("?").trim(),
+                    f.prop_str("plan").unwrap_or("(none)").trim()
+                )
+            })
+            .collect();
+        let places = state
+            .entities
+            .values()
+            .filter(|e| e.kind == EntityKind::Location)
+            .map(|l| format!("{} [{}]", l.name, l.id))
+            .take(80)
+            .collect();
+        let attention = self
+            .store
+            .render_counts(self.branch)
+            .await?
+            .into_iter()
+            .map(|(c, n)| format!("{}: {n} scene(s) read", name_of(&state, &c)))
+            .collect();
+        let view = View {
+            now: self.now,
+            characters,
+            recent,
+            factions,
+            places,
+            quests: self
+                .world
+                .quests
+                .iter()
+                .map(|q| format!("{}: {}", q.id, q.title))
+                .collect(),
+            attention,
+            notes: self.director_notes.clone(),
+            max_actions,
+        };
+        let plan = d.plan(&view).await?;
+        self.director_next = Some(self.now + period);
+        let source = Source::Director { call: plan.call };
+        self.director_notes = plan.notes.clone();
+        self.write(
+            EventDraft::new(
+                self.now,
+                EventKind::Meta(MetaEvent::Comment {
+                    text: format!("{DIRECTOR_NOTES}{}", plan.notes),
+                }),
+                Visibility::Referee,
+            )
+            .source(source.clone()),
+            vec![],
+        )
+        .await?;
+        let is = |id: &EntityId, kind: EntityKind| state.get(id).is_some_and(|e| e.kind == kind);
+        for a in plan.actions {
+            let note = match a {
+                Action::Inject { location, text } if is(&location, EntityKind::Location) => {
+                    let present: Vec<EntityId> = state
+                        .contents(&location)
+                        .filter(|e| e.kind == EntityKind::Character)
+                        .map(|e| e.id.clone())
+                        .collect();
+                    let perceptions: Vec<PerceptionDraft> = present
+                        .iter()
+                        .map(|c| {
+                            PerceptionDraft::full(c.clone(), tn_core::Sense::Sight, text.clone())
+                        })
+                        .collect();
+                    self.wake(&perceptions, &[], &state);
+                    self.write(
+                        EventDraft::new(
+                            self.now,
+                            EventKind::Outcome {
+                                summary: text.clone(),
+                                public_text: text.clone(),
+                                hidden_truth: None,
+                                duration: None,
+                            },
+                            Visibility::Perceivable,
+                        )
+                        .at(location.clone())
+                        .source(source.clone()),
+                        perceptions,
+                    )
+                    .await?;
+                    format!("at {}: {text}", name_of(&state, &location))
+                }
+                Action::Whisper { to, text } if is(&to, EntityKind::Character) => {
+                    self.whisper(&to, text.clone(), source.clone()).await?;
+                    format!("whispers to {}: {text}", name_of(&state, &to))
+                }
+                Action::Create {
+                    name,
+                    description,
+                    sheet,
+                    goals,
+                    location,
+                } if is(&location, EntityKind::Location) => {
+                    let summary = format!("{name} arrives");
+                    self.add_person(
+                        &name,
+                        &description,
+                        &sheet,
+                        &goals,
+                        &location,
+                        tn_core::Props::new(),
+                        &summary,
+                        source.clone(),
+                    )
+                    .await?;
+                    format!(
+                        "brings in {name} at {}: {goals}",
+                        name_of(&state, &location)
+                    )
+                }
+                Action::OfferQuest { to, quest } if is(&to, EntityKind::Character) => {
+                    let Some(q) = self.world.quests.iter().find(|q| q.id == quest).cloned() else {
+                        continue;
+                    };
+                    let c = state.get(&to).expect("checked");
+                    let mut quests = c
+                        .props
+                        .get(crate::watchers::QUESTS)
+                        .and_then(serde_json::Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    if quests.contains_key(&q.id) {
+                        continue;
+                    }
+                    quests.insert(q.id.clone(), q.entry(&self.world.watchers));
+                    self.write(
+                        EventDraft::new(
+                            self.now,
+                            EventKind::StateChange(vec![tn_core::StateOp::SetProp {
+                                entity: to.clone(),
+                                key: crate::watchers::QUESTS.into(),
+                                value: serde_json::Value::Object(quests),
+                            }]),
+                            Visibility::System,
+                        )
+                        .by(to.clone())
+                        .source(source.clone()),
+                        vec![],
+                    )
+                    .await?;
+                    self.whisper(
+                        &to,
+                        format!("New quest: {}. {}", q.title, q.description.trim()),
+                        source.clone(),
+                    )
+                    .await?;
+                    format!("offers {} the quest {}", name_of(&state, &to), q.title)
+                }
+                Action::AddGoal { to, goal } if is(&to, EntityKind::Character) => {
+                    let goals = state
+                        .get(&to)
+                        .and_then(|c| c.prop_str("goals"))
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    self.write(
+                        EventDraft::new(
+                            self.now,
+                            EventKind::StateChange(vec![tn_core::StateOp::SetProp {
+                                entity: to.clone(),
+                                key: "goals".into(),
+                                value: serde_json::json!(format!("{goals}\n\n{goal}").trim()),
+                            }]),
+                            Visibility::System,
+                        )
+                        .by(to.clone())
+                        .source(source.clone()),
+                        vec![],
+                    )
+                    .await?;
+                    format!("adds a goal for {}: {goal}", name_of(&state, &to))
+                }
+                other => {
+                    tracing::warn!(action = ?other, "director action names something that isn't there");
+                    continue;
+                }
+            };
+            self.write(
+                EventDraft::new(
+                    self.now,
+                    EventKind::Meta(MetaEvent::Inject {
+                        note: format!("Director {note}"),
+                    }),
+                    Visibility::System,
+                )
+                .source(source.clone()),
+                vec![],
+            )
+            .await?;
         }
         Ok(())
     }
@@ -1079,6 +1674,21 @@ impl Engine {
                 return Err(e);
             }
         };
+        let off_stage = match self.tick_factions().await {
+            Ok(()) => self.direct().await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = off_stage {
+            if let Some(reason) = budget_reason(&e) {
+                self.meta(MetaEvent::BudgetPause {
+                    scope: "llm".into(),
+                    reason: reason.clone(),
+                })
+                .await?;
+                return Ok(Some(StopReason::Budget(reason)));
+            }
+            return Err(e);
+        }
         let Some(t) = self.busy.values().min().copied() else {
             return Ok(Some(if awaiting {
                 StopReason::AwaitingChoices

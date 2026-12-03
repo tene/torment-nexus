@@ -161,6 +161,12 @@ prefetching places near idle characters with spare budget.
 
 ## Phase 6: The world beyond the players
 
+- Done: factions on a coarse clock (`[[faction]]`): reports from members, a
+  private plan, offscreen events as lore at places and regions, word to
+  members, new people on the road.
+- Done: the director (`[world] director = off|light|medium|heavy`): inject,
+  whisper, new characters, quests and goals, all logged as Meta events, with
+  private notes between looks and rendered scenes as reader attention.
 - Factions on a coarse clock with offscreen events (§12.1).
 - The director (§12.2).
 - Attention-weighted scheduling across several branches (§15.3).

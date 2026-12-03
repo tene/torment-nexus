@@ -107,3 +107,25 @@ impl Store {
         row.as_ref().map(render_from_row).transpose()
     }
 }
+
+impl Store {
+    /// How many scenes have been rendered for each character on `branch`: a
+    /// rough measure of whose stories readers follow (design §15.3).
+    pub async fn render_counts(&self, branch: BranchId) -> Result<Vec<(EntityId, u64)>> {
+        let rows = sqlx::query(
+            "SELECT character, COUNT(*) AS n FROM renders WHERE branch = ? GROUP BY character ORDER BY n DESC",
+        )
+        .bind(branch.to_string())
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                (
+                    EntityId::from(r.get::<String, _>("character").as_str()),
+                    r.get::<i64, _>("n") as u64,
+                )
+            })
+            .collect())
+    }
+}

@@ -60,6 +60,38 @@ pub struct WorldFile {
     /// listed here or loaded from the files in `world.catalogs`.
     #[serde(default, rename = "entry")]
     pub catalog: Vec<OptionDef>,
+    #[serde(default, rename = "faction")]
+    pub factions: Vec<FactionDef>,
+}
+
+/// A faction (design §12.1): a group with goals, resources and a private plan
+/// that acts offscreen on a coarse clock.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FactionDef {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// What it wants.
+    #[serde(default)]
+    pub goals: String,
+    /// What it has to work with: money, people, influence.
+    #[serde(default)]
+    pub resources: String,
+    /// How it stands with other factions and people.
+    #[serde(default)]
+    pub relationships: String,
+    /// Its private plan to start with.
+    #[serde(default)]
+    pub plan: String,
+    /// Characters who belong to it; what they perceive reaches it as reports.
+    #[serde(default)]
+    pub members: Vec<String>,
+    /// Hours of world time between its turns; the world's `faction_hours` if
+    /// not set.
+    #[serde(default)]
+    pub every_hours: Option<f64>,
 }
 
 /// A catalog file: `[[entry]]` tables, the same shape as a choice's options.
@@ -109,10 +141,40 @@ pub struct WorldMeta {
     /// Reference wikis the referee may search and read (design §8.3).
     #[serde(default, rename = "wiki")]
     pub wikis: Vec<WikiDef>,
+    /// Hours of world time between faction turns (default 24).
+    #[serde(default)]
+    pub faction_hours: Option<f64>,
+    /// How hard the director pushes the story (design §12.2).
+    #[serde(default)]
+    pub director: Director,
     /// Which rulings deserve a second, more careful look by the `review`
     /// model: "any use of magic; anything that grants lasting power".
     #[serde(default)]
     pub review: Option<String>,
+}
+
+/// Director intensity (design §12.2): how often the story-planning agent looks
+/// at the world, and how much it may do each time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Director {
+    #[default]
+    Off,
+    Light,
+    Medium,
+    Heavy,
+}
+
+impl Director {
+    /// World hours between looks, and the most actions per look.
+    pub fn cadence(self) -> Option<(f64, usize)> {
+        match self {
+            Director::Off => None,
+            Director::Light => Some((8.0, 1)),
+            Director::Medium => Some((3.0, 2)),
+            Director::Heavy => Some((1.0, 3)),
+        }
+    }
 }
 
 /// A MediaWiki site the referee may consult. Only declared sites are reachable.
@@ -799,6 +861,9 @@ impl WorldFile {
                 "entity #{i}: {e} (items must be listed after their containers)"
             ))
         })?;
+        for f in &self.factions {
+            add(&f.id)?;
+        }
         for ch in &self.channels {
             add(&ch.id)?;
             for m in &ch.members {
@@ -1046,6 +1111,27 @@ impl WorldFile {
                 }
             }
         }
+        for f in &self.factions {
+            if f.id.is_empty() || f.name.trim().is_empty() {
+                return Err(WorldError::Invalid(
+                    "a faction needs an id and a name".into(),
+                ));
+            }
+            for m in &f.members {
+                if !self.characters.iter().any(|c| &c.id == m) {
+                    return Err(WorldError::Invalid(format!(
+                        "faction {} has unknown member {m}",
+                        f.id
+                    )));
+                }
+            }
+            if f.every_hours.is_some_and(|h| h <= 0.0) {
+                return Err(WorldError::Invalid(format!(
+                    "faction {}: every_hours must be positive",
+                    f.id
+                )));
+            }
+        }
         let mut wikis = BTreeSet::new();
         for w in &self.world.wikis {
             if w.id.is_empty() || !wikis.insert(w.id.as_str()) {
@@ -1249,6 +1335,30 @@ impl WorldFile {
                 kind: EntityKind::Item,
                 name: i.name.clone(),
                 container: Some(i.container.as_str().into()),
+                props,
+            });
+        }
+        for f in &self.factions {
+            let mut props = tn_core::Props::new();
+            for (k, v) in [
+                ("description", &f.description),
+                ("goals", &f.goals),
+                ("resources", &f.resources),
+                ("relationships", &f.relationships),
+                ("plan", &f.plan),
+            ] {
+                if !v.trim().is_empty() {
+                    props.insert(k.into(), json!(v.trim()));
+                }
+            }
+            props.insert("members".into(), json!(f.members));
+            let hours = f.every_hours.or(self.world.faction_hours).unwrap_or(24.0);
+            props.insert("every_secs".into(), json!((hours * 3600.0).round() as i64));
+            ops.push(StateOp::Create {
+                id: f.id.as_str().into(),
+                kind: EntityKind::Faction,
+                name: f.name.clone(),
+                container: None,
                 props,
             });
         }
