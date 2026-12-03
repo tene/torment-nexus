@@ -288,33 +288,10 @@ async fn main() -> Result<()> {
             if b.paused {
                 bail!("branch {} is paused", b.label);
             }
-            let wf = tn_world::load_definition(&store, w.id).await?;
             let gw = Arc::new(Gateway::from_config(&cfg.llm, Arc::new(store.clone())).await?);
-            let run = ulid::Ulid::new().to_string();
-            gw.add_cap(Cap {
-                scope: format!("run:{run}"),
-                period: Period::Total,
-                usd: max_usd,
-            })?;
-            let ctx = CallContext::default()
-                .world(w.id.to_string())
-                .branch(b.id.to_string())
-                .run(run.clone());
-            let minds_map = tn_sim::llm_minds(&wf, &gw, &ctx);
-            let resolver = tn_sim::Resolver::new(
-                gw.clone(),
-                wf.world.rules.clone(),
-                wf.world.tone.clone(),
-                ctx,
-            )
-            .with_improvise(wf.world.improvise);
-            let config = tn_sim::EngineConfig {
-                run_id: run.clone(),
-                max_beats,
-                ..Default::default()
-            };
             let mut engine =
-                tn_sim::Engine::new(store.clone(), b.id, wf, minds_map, resolver, config).await?;
+                tn_sim::launch(store.clone(), gw.clone(), w.id, b.id, max_usd, max_beats).await?;
+            let run = engine.run_id().to_owned();
             if let Some(m) = minutes {
                 engine.run_for(tn_core::WorldDuration::minutes(m));
             }
@@ -375,6 +352,8 @@ async fn main() -> Result<()> {
             }
             let mut app = tn_web::App::new(store, gateway, password);
             app.generation_max_usd = cfg.web.generation_max_usd;
+            app.story_style = cfg.story.style.clone();
+            app.story_content = cfg.story.content.clone();
             axum::serve(listener, tn_web::app(app)).await?;
             Ok(())
         }

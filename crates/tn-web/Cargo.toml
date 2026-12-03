@@ -12,6 +12,7 @@ serde.workspace = true
 serde_json.workspace = true
 tn-core.workspace = true
 tn-llm.workspace = true
+tn-sim.workspace = true
 tn-store.workspace = true
 tn-story.workspace = true
 tn-world.workspace = true

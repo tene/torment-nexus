@@ -2256,6 +2256,7 @@ dependencies = [
  "serde_json",
  "tn-core",
  "tn-llm",
+ "tn-sim",
  "tn-store",
  "tn-story",
  "tn-world",

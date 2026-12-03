@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::future::join_all;
 use tn_core::{
@@ -52,6 +53,50 @@ pub enum StopReason {
     MaxBeats,
     Until,
     NoActors,
+    /// Asked to stop between beats (paused from the UI).
+    Stopped,
+}
+
+/// An engine for `branch` with LLM minds and resolver, every call capped by
+/// `max_usd` for this run. Shared by `tn run` and the web UI.
+pub async fn launch(
+    store: Store,
+    gateway: Arc<Gateway>,
+    world: tn_core::WorldId,
+    branch: tn_core::BranchId,
+    max_usd: f64,
+    max_beats: Option<u64>,
+) -> Result<Engine, SimError> {
+    let wf = tn_world::load_definition(&store, world)
+        .await
+        .map_err(|e| SimError::Mind {
+            character: "world".into(),
+            message: e.to_string(),
+        })?;
+    let run = ulid::Ulid::new().to_string();
+    gateway.add_cap(tn_llm::Cap {
+        scope: format!("run:{run}"),
+        period: tn_llm::Period::Total,
+        usd: max_usd,
+    })?;
+    let ctx = CallContext::default()
+        .world(world.to_string())
+        .branch(branch.to_string())
+        .run(run.clone());
+    let minds = llm_minds(&wf, &gateway, &ctx);
+    let resolver = Resolver::new(
+        gateway.clone(),
+        wf.world.rules.clone(),
+        wf.world.tone.clone(),
+        ctx,
+    )
+    .with_improvise(wf.world.improvise);
+    let config = EngineConfig {
+        run_id: run,
+        max_beats,
+        ..Default::default()
+    };
+    Engine::new(store, branch, wf, minds, resolver, config).await
 }
 
 /// Build an LLM mind for every character whose world-file mind is not `none`.
@@ -145,6 +190,11 @@ impl Engine {
     /// Every event the engine writes, as it writes it.
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.events.subscribe()
+    }
+
+    /// This run's id, the scope of its spending cap (`run:<id>`).
+    pub fn run_id(&self) -> &str {
+        &self.config.run_id
     }
 
     pub fn now(&self) -> WorldTime {
@@ -250,13 +300,22 @@ impl Engine {
 
     /// Run until a stop condition.
     pub async fn run(&mut self) -> Result<StopReason, SimError> {
+        self.run_while(&AtomicBool::new(false)).await
+    }
+
+    /// Run until a stop reason, or until `stop` is set; it is checked between
+    /// beats, so the beat in progress finishes first.
+    pub async fn run_while(&mut self, stop: &AtomicBool) -> Result<StopReason, SimError> {
         if self.minds.is_empty() {
             return Ok(StopReason::NoActors);
         }
         self.first_look().await?;
         loop {
-            if let Some(stop) = self.step().await? {
-                return Ok(stop);
+            if stop.load(Ordering::SeqCst) {
+                return Ok(StopReason::Stopped);
+            }
+            if let Some(reason) = self.step().await? {
+                return Ok(reason);
             }
         }
     }

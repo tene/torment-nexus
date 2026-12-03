@@ -215,6 +215,92 @@ description = "An old keeper."
             .collect()
     }
 
+    async fn signed_in(app: &Router) -> String {
+        let (_, headers, _) = send(app, form("/login", "", "password=sesame")).await;
+        headers[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned()
+    }
+
+    async fn wait_for(app: &Router, cookie: &str, uri: &str, text: &str) -> String {
+        for _ in 0..200 {
+            let (_, _, page) = send(
+                app,
+                Request::get(uri)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            if page.contains(text) {
+                return page;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("{uri} never showed {text:?}");
+    }
+
+    #[tokio::test]
+    async fn runs_start_and_pause_from_the_log_page() {
+        let store = Store::open_in_memory().await.unwrap();
+        let (_, b) = tn_world::import(&store, &tn_world::WorldFile::parse(ISLAND).unwrap())
+            .await
+            .unwrap();
+        // The keeper just waits, a minute at a time.
+        let mock = Arc::new(MockBackend::with_handler("mock", |_| {
+            Ok(MockBackend::tool_call(
+                "wait",
+                serde_json::json!({"minutes": 1}),
+            ))
+        }));
+        let cfg: LlmConfig = toml::from_str(&CONFIG.replace("worldbuild", "player")).unwrap();
+        let mut backends: HashMap<String, Arc<dyn LlmBackend>> = HashMap::new();
+        backends.insert("mock".into(), mock);
+        let gw = Arc::new(
+            Gateway::with_backends(&cfg, backends, Arc::new(MemorySink::default()))
+                .await
+                .unwrap(),
+        );
+        let app = app(App::new(store.clone(), Some(gw), Some("sesame".into())));
+        let log = format!("/b/{}", b.id);
+
+        // Signed out: no controls, and starting is refused.
+        let (_, page) = get_text(&app, &log).await;
+        assert!(!page.contains("class=runbox"));
+        let (status, _, _) = send(&app, form(&format!("{log}/run"), "", "max_usd=1")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(store.head_seq(b.id).await.unwrap(), 1);
+
+        let cookie = signed_in(&app).await;
+        wait_for(&app, &cookie, &log, "Not running.").await;
+
+        // A capped run stops at its beat limit.
+        send(
+            &app,
+            form(&format!("{log}/run"), &cookie, "max_usd=1&max_beats=3"),
+        )
+        .await;
+        wait_for(&app, &cookie, &log, "beat limit reached").await;
+        assert!(store.head_seq(b.id).await.unwrap() > 1);
+
+        // An open-ended run keeps going until paused.
+        send(
+            &app,
+            form(&format!("{log}/run"), &cookie, "max_usd=1&max_beats="),
+        )
+        .await;
+        wait_for(&app, &cookie, &log, "<b>Running</b>").await;
+        send(&app, form(&format!("{log}/pause"), &cookie, "")).await;
+        wait_for(&app, &cookie, &log, "Stopped: paused").await;
+        // A bad cap is refused.
+        let (status, _, _) = send(&app, form(&format!("{log}/run"), &cookie, "max_usd=lots")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
     #[tokio::test]
     async fn read_only_without_a_password() {
         let store = Store::open_in_memory().await.unwrap();
@@ -328,5 +414,166 @@ description = "An old keeper."
         assert_eq!(worlds.len(), 1);
         assert_eq!(worlds[0].name, "Storm Island");
         assert!(store.draft(id).await.unwrap().unwrap().world.is_some());
+    }
+
+    #[tokio::test]
+    async fn inspect_walk_and_edit_the_world() {
+        let store = Store::open_in_memory().await.unwrap();
+        let wf = tn_world::WorldFile::parse(include_str!("../../../worlds/amulet.toml")).unwrap();
+        let (_, b) = tn_world::import(&store, &wf).await.unwrap();
+        let app = app(App::new(store.clone(), None, Some("sesame".into())));
+        let at = |e: &str| format!("/b/{}/at/{e}", b.id);
+
+        // Anyone can look around, hidden things included.
+        let (status, world) = get_text(&app, &format!("/b/{}/world", b.id)).await;
+        assert_eq!(status, StatusCode::OK, "{world}");
+        assert!(world.contains(&at("cellar")) && world.contains("Mara"));
+        let (_, shrine) = get_text(&app, &at("shrine")).await;
+        assert!(shrine.contains("iron key") && shrine.contains("hidden"));
+        assert!(
+            shrine.contains(&at("square")),
+            "exits link to where they lead"
+        );
+        assert!(
+            shrine.contains("What Sister Ada sees"),
+            "what each person sees"
+        );
+        assert!(!shrine.contains("<h2>Edit</h2>"), "no editing signed out");
+        let (_, cellar) = get_text(&app, &at("cellar")).await;
+        assert!(cellar.contains(&at("amulet")), "contents of a locked chest");
+
+        // Signed out, edits are refused.
+        let edit = format!("/b/{}/edit", b.id);
+        let (status, _, _) = send(&app, form(&edit, "", "op=delete&entity=lantern")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(store.head_seq(b.id).await.unwrap(), 1);
+
+        let cookie = signed_in(&app).await;
+        let (_, _, shrine) = send(
+            &app,
+            Request::get(at("shrine"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert!(shrine.contains("<h2>Edit</h2>"));
+
+        // Create, move, change, set a prop, delete.
+        let (status, headers, body) = send(
+            &app,
+            form(
+                &edit,
+                &cookie,
+                "op=create&entity=shrine&container=shrine&name=a+brass+lantern&description=Dented.&hidden_flag=1",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        assert_eq!(headers[header::LOCATION], at("brass_lantern"));
+        let ok = |r: (StatusCode, HeaderMapOut, String)| {
+            assert_eq!(r.0, StatusCode::SEE_OTHER, "{}", r.2)
+        };
+        ok(send(
+            &app,
+            form(
+                &edit,
+                &cookie,
+                "op=move&entity=brass_lantern&container=mara",
+            ),
+        )
+        .await);
+        ok(send(&app, form(&edit, &cookie, "op=describe&entity=brass_lantern&name=a+green+lantern&description=Dented+and+green.")).await);
+        ok(send(
+            &app,
+            form(
+                &edit,
+                &cookie,
+                "op=prop&entity=brass_lantern&key=lit&value=true",
+            ),
+        )
+        .await);
+        ok(send(&app, form(&edit, &cookie, "op=delete&entity=lantern")).await);
+        // A change that doesn't fit is refused with a reason.
+        let (status, _, body) = send(
+            &app,
+            form(&edit, &cookie, "op=move&entity=amulet&container=nowhere"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("doesn"), "{body}");
+
+        let (_, state) = store.head_state(b.id).await.unwrap();
+        let l = state.get(&EntityId::from("brass_lantern")).unwrap();
+        assert_eq!(l.name, "a green lantern");
+        assert_eq!(l.container, Some(EntityId::from("mara")));
+        assert_eq!(l.props.get("lit"), Some(&serde_json::Value::Bool(true)));
+        assert_eq!(l.props.get("hidden"), Some(&serde_json::Value::Bool(true)));
+        assert!(state.get(&EntityId::from("lantern")).is_none());
+        // The edits are in the log, from a human.
+        let events = store
+            .events(b.id, &tn_store::EventQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 6);
+        assert!(events[1..].iter().all(|e| e.source == Source::Human));
+        let (_, mara) = get_text(&app, &at("mara")).await;
+        assert!(mara.contains("a green lantern"));
+    }
+
+    #[tokio::test]
+    async fn narrate_a_story_from_its_page() {
+        let store = Store::open_in_memory().await.unwrap();
+        let (_, b) = tn_world::import(&store, &tn_world::WorldFile::parse(ISLAND).unwrap())
+            .await
+            .unwrap();
+        store
+            .append(
+                b.id,
+                EventDraft::new(
+                    WorldTime(60),
+                    EventKind::Thought {
+                        text: "Storm coming.".into(),
+                    },
+                    Visibility::private("keeper"),
+                )
+                .by("keeper"),
+                vec![],
+            )
+            .await
+            .unwrap();
+        let mock = Arc::new(MockBackend::with_handler("mock", |_| {
+            Ok(MockBackend::tool_call(
+                "write_scene",
+                serde_json::json!({"paragraphs": [{"text": "The keeper smelled the storm.", "items": [1]}]}),
+            ))
+        }));
+        let cfg: LlmConfig = toml::from_str(&CONFIG.replace("worldbuild", "narrator")).unwrap();
+        let mut backends: HashMap<String, Arc<dyn LlmBackend>> = HashMap::new();
+        backends.insert("mock".into(), mock);
+        let gw = Arc::new(
+            Gateway::with_backends(&cfg, backends, Arc::new(MemorySink::default()))
+                .await
+                .unwrap(),
+        );
+        let app = app(App::new(store.clone(), Some(gw), Some("sesame".into())));
+        let story = format!("/s/{}/keeper", b.id);
+        let (_, page) = get_text(&app, &story).await;
+        assert!(!page.contains("Narrate</button>"), "signed out");
+        let cookie = signed_in(&app).await;
+        let page = wait_for(&app, &cookie, &story, "Narrate</button>").await;
+        assert!(page.contains("1 scene(s) not narrated"));
+        let (status, _, body) = send(
+            &app,
+            form(
+                &format!("{story}/narrate"),
+                &cookie,
+                "max_usd=0.5&max_scenes=2",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        let page = wait_for(&app, &cookie, &story, "The keeper smelled the storm.").await;
+        assert!(!page.contains("Narrate</button>"));
     }
 }
