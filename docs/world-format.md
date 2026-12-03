@@ -89,6 +89,15 @@ standing where a new way appears notices it. Each pair the cartographer has
 considered is listed in a `surveyed` prop on both places, so it isn't asked
 about again; clear that prop to have a pair looked at afresh.
 
+The worldbuilder writes lasting facts about what it makes. When it builds a
+place it reads the latest facts about the area plus the facts from anywhere
+in the world most related to where it is building (by embedding when an
+`embedding` role is configured, otherwise by shared words). Once eight new
+facts are about a region, its `summary` is rewritten to include them (the
+`summarize` role if set, otherwise the worldbuilder's model), so summaries
+written in the world file grow with the world. The place beyond an
+unexplored exit starts being built as soon as someone sets off along it.
+
 ## `[[item]]`
 
 Anything portable or interactive that matters: tools, keys, letters,

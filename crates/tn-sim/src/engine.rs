@@ -34,6 +34,9 @@ pub struct EngineConfig {
     pub max_beats: Option<u64>,
     /// Stop before the clock passes this time.
     pub until: Option<WorldTime>,
+    /// Start building an unexplored place when someone sets off toward it,
+    /// rather than when they arrive.
+    pub prefetch: bool,
 }
 
 impl Default for EngineConfig {
@@ -43,6 +46,7 @@ impl Default for EngineConfig {
             beat_window: WorldDuration::secs(2),
             max_beats: None,
             until: None,
+            prefetch: true,
         }
     }
 }
@@ -199,6 +203,18 @@ pub struct Engine {
     growth: Option<Growth>,
     /// Places built so far this run, for spacing cartographer surveys.
     grown: u32,
+    /// Places being built ahead of a traveller's arrival, by exit.
+    prefetched: BTreeMap<EntityId, tokio::task::JoinHandle<Prefetch>>,
+}
+
+type Prefetch = Result<Result<crate::worldbuild::Built, String>, LlmError>;
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        for h in self.prefetched.values() {
+            h.abort();
+        }
+    }
 }
 
 /// Makes a mind for someone created mid-story.
@@ -270,6 +286,7 @@ impl Engine {
             waiting: Default::default(),
             growth: None,
             grown: 0,
+            prefetched: BTreeMap::new(),
         })
     }
 
@@ -594,6 +611,7 @@ impl Engine {
                 return Err(e);
             }
         }
+        self.prefetch().await?;
         Ok(None)
     }
 
@@ -669,28 +687,16 @@ impl Engine {
         Ok(())
     }
 
-    /// Make the place an unexplored exit leads to. None if it can't be made.
-    async fn grow(
-        &mut self,
+    /// The lore the worldbuilder gets for the place beyond `exit`.
+    async fn lore_for(
+        &self,
         state: &WorldState,
         exit: &tn_core::Entity,
-    ) -> Result<Option<EntityId>, SimError> {
+    ) -> Result<Vec<String>, SimError> {
         let Some(growth) = &self.growth else {
-            return Ok(None);
+            return Ok(vec![]);
         };
-        let near = crate::worldbuild::nearby(state, exit);
-        let regions: Vec<EntityId> = exit
-            .container
-            .as_ref()
-            .and_then(|c| state.get(c))
-            .map(|o| {
-                tn_world::geo::regions(state, o)
-                    .into_iter()
-                    .map(|r| r.id.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let lore: Vec<String> = self
+        let facts: Vec<tn_core::LoreFact> = self
             .store
             .events(
                 self.branch,
@@ -702,22 +708,107 @@ impl Engine {
             .await?
             .into_iter()
             .filter_map(|e| match e.kind {
-                EventKind::LoreFact(f)
-                    if f.location.as_ref().is_some_and(|l| near.contains(l))
-                        || f.region.as_ref().is_some_and(|r| regions.contains(r)) =>
-                {
-                    Some(f.text)
-                }
+                EventKind::LoreFact(f) => Some(f),
                 _ => None,
             })
             .collect();
-        let lore = &lore[lore.len().saturating_sub(40)..];
-        let built = match growth.builder.build(state, &exit.id, lore).await? {
-            Ok(b) => b,
-            Err(problem) => {
-                tracing::warn!(exit = %exit.id, %problem, "could not build the place beyond");
-                return Ok(None);
+        growth
+            .builder
+            .lore_for(&self.store, state, exit, &facts)
+            .await
+    }
+
+    /// Start building the place beyond any unexplored exit someone has just set
+    /// off along, so it is ready (or nearly) when they arrive, while everyone
+    /// else carries on. Builds for exits that have since been explored are
+    /// dropped.
+    async fn prefetch(&mut self) -> Result<(), SimError> {
+        if !self.config.prefetch || self.growth.is_none() {
+            return Ok(());
+        }
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let is_stub = |id: &EntityId| {
+            state
+                .get(id)
+                .is_some_and(|e| matches!(e.target, Some(tn_core::ExitTarget::Stub { .. })))
+        };
+        self.prefetched.retain(|exit, h| {
+            let keep = is_stub(exit);
+            if !keep {
+                h.abort();
             }
+            keep
+        });
+        let setting_off: Vec<tn_core::Entity> = state
+            .entities
+            .values()
+            .filter(|c| c.kind == EntityKind::Character)
+            .filter_map(|c| c.container.as_ref())
+            .filter(|x| is_stub(x) && !self.prefetched.contains_key(*x))
+            .filter_map(|x| state.get(x).cloned())
+            .collect();
+        for exit in setting_off {
+            if self.prefetched.contains_key(&exit.id) {
+                continue;
+            }
+            let lore = self.lore_for(&state, &exit).await?;
+            let builder = self.growth.as_ref().expect("checked above").builder.clone();
+            let at = state.clone();
+            let id = exit.id.clone();
+            tracing::info!(exit = %id, "prefetching the place beyond");
+            self.prefetched.insert(
+                exit.id.clone(),
+                tokio::spawn(async move { builder.build(&at, &id, &lore).await }),
+            );
+        }
+        Ok(())
+    }
+
+    /// Make the place an unexplored exit leads to. None if it can't be made.
+    async fn grow(
+        &mut self,
+        state: &WorldState,
+        exit: &tn_core::Entity,
+    ) -> Result<Option<EntityId>, SimError> {
+        if self.growth.is_none() {
+            return Ok(None);
+        }
+        // A build started when the traveller set off, if it still fits.
+        let mut built = None;
+        if let Some(handle) = self.prefetched.remove(&exit.id) {
+            match handle.await {
+                Ok(Ok(Ok(b))) => {
+                    let mut trial = state.clone();
+                    if trial.apply_all(&b.ops).is_ok() {
+                        built = Some(b);
+                    } else {
+                        tracing::info!(exit = %exit.id, "prefetched place no longer fits; building again");
+                    }
+                }
+                Ok(Err(e)) => return Err(e.into()),
+                Ok(Ok(Err(problem))) => {
+                    tracing::warn!(exit = %exit.id, %problem, "could not build the place beyond");
+                    return Ok(None);
+                }
+                Err(e) => tracing::warn!(exit = %exit.id, error = %e, "prefetch task failed"),
+            }
+        }
+        let built = match built {
+            Some(b) => b,
+            None => {
+                let lore = self.lore_for(state, exit).await?;
+                let growth = self.growth.as_ref().expect("checked above");
+                match growth.builder.build(state, &exit.id, &lore).await? {
+                    Ok(b) => b,
+                    Err(problem) => {
+                        tracing::warn!(exit = %exit.id, %problem, "could not build the place beyond");
+                        return Ok(None);
+                    }
+                }
+            }
+        };
+        let Some(growth) = &self.growth else {
+            return Ok(None);
         };
         let call = built.calls.last().copied();
         self.write(
@@ -800,7 +891,82 @@ impl Engine {
         if every.is_some_and(|n| self.grown.is_multiple_of(n)) {
             self.survey().await?;
         }
+        self.fold_regions().await?;
         Ok(Some(built.location))
+    }
+
+    /// Rewrite the summary of any region with enough new facts about it, so the
+    /// summaries the worldbuilder reads stay current.
+    pub async fn fold_regions(&mut self) -> Result<(), SimError> {
+        let Some(growth) = &self.growth else {
+            return Ok(());
+        };
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let facts: Vec<(u64, tn_core::LoreFact)> = self
+            .store
+            .events(
+                self.branch,
+                &EventQuery {
+                    kind_tag: Some("lore_fact".into()),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                EventKind::LoreFact(f) => Some((e.seq, f)),
+                _ => None,
+            })
+            .collect();
+        let mut changes = Vec::new();
+        for region in state
+            .entities
+            .values()
+            .filter(|e| e.kind == EntityKind::Region)
+        {
+            let folded = region
+                .props
+                .get(crate::worldbuild::FOLDED_SEQ)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let new: Vec<&(u64, tn_core::LoreFact)> = facts
+                .iter()
+                .filter(|(seq, f)| *seq > folded && f.region.as_ref() == Some(&region.id))
+                .collect();
+            if new.len() < crate::worldbuild::FOLD_AFTER {
+                continue;
+            }
+            let texts: Vec<String> = new.iter().map(|(_, f)| f.text.clone()).collect();
+            let last = new.last().map(|(seq, _)| *seq).unwrap_or(folded);
+            if let Some((summary, call)) = growth.builder.fold_region(region, &texts).await? {
+                changes.push((region.id.clone(), summary, last, call));
+            }
+        }
+        for (region, summary, last, call) in changes {
+            tracing::info!(%region, "folded new facts into the region summary");
+            self.write(
+                EventDraft::new(
+                    self.now,
+                    EventKind::StateChange(vec![
+                        tn_core::StateOp::SetProp {
+                            entity: region.clone(),
+                            key: "summary".into(),
+                            value: serde_json::json!(summary),
+                        },
+                        tn_core::StateOp::SetProp {
+                            entity: region,
+                            key: crate::worldbuild::FOLDED_SEQ.into(),
+                            value: serde_json::json!(last),
+                        },
+                    ]),
+                    Visibility::System,
+                )
+                .source(Source::Worldbuilder { call: Some(call) }),
+                vec![],
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// Run the cartographer: link nearby places with no short way between

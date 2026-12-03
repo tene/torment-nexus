@@ -111,11 +111,13 @@ get stuck. Those numbers tune everything after.
 
 Done: coordinates (given or laid out from exits), regions with summaries,
 unexplored exits, the two-pass worldbuilder with a context bundle of regions,
-nearby places, nearby stubs and lore about the area, stub merging, links to
-nearby places, minds for the people it creates, a schematic map view, and
-the cartographer pass, with new ways announced to people standing there.
-Still to do: lore retrieval by embedding, region summaries updated from lore,
-and prefetching.
+nearby places, nearby stubs and lore, stub merging, links to nearby places,
+minds for the people it creates, a schematic map view, the cartographer pass
+(with new ways announced to people standing there), lore retrieval by
+relevance (embeddings when an `embedding` role is set, shared words
+otherwise), region summaries rewritten as facts accumulate, and building a
+place as soon as someone sets off toward it. Left for the work queue (§15):
+prefetching places near idle characters with spare budget.
 
 - Coordinates, regions and region summaries (§9.1).
 - Stubs and on-demand location generation with the two-pass worldbuilder (§9.3).
