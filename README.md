@@ -76,6 +76,12 @@ catalogs before they enter the story. [worlds/spaceship.toml](worlds/spaceship.t
 is a small freighter adrift with three crew whose goals collide (restart the
 reactor, find the stowaway, take the bridge) to try it with.
 
+Beyond the players: factions (`[[faction]]`) take turns offscreen on their own
+clock, hearing what their members perceive, keeping a private plan and
+changing the world out of sight; and an optional director (`[world] director`)
+watches the whole story and nudges it with the same levers you have, every
+nudge marked in the log. The Merchants' Guild in The Amulet is a faction.
+
 `tn run` and `tn story --render` require `--max-usd`. Narration style (person, tense,
 interiority, a style guide) and your own content profile live under `[story]` in
 `torment.toml`; the world's `tone` is its content profile.

@@ -311,6 +311,11 @@ pub enum Source {
     Director {
         call: Option<LlmCallId>,
     },
+    /// A faction's offscreen turn (design §12.1).
+    Faction {
+        faction: EntityId,
+        call: Option<LlmCallId>,
+    },
 }
 
 impl Source {
@@ -320,7 +325,8 @@ impl Source {
             | Source::Resolver { call }
             | Source::Worldbuilder { call }
             | Source::Narrator { call }
-            | Source::Director { call } => *call,
+            | Source::Director { call }
+            | Source::Faction { call, .. } => *call,
             _ => None,
         }
     }

@@ -35,6 +35,8 @@ paragraph.
 | `levels`, `level_up` | XP needed for each level after the first (`[100, 300, 600]`), and a `[[choice]]` id offered on each level gained. Characters' `level` prop follows their `xp`. |
 | `review` | Which rulings deserve a second, more careful look: `"any use of magic; anything that grants lasting power"`. The referee hands matching attempts to the `review` model (set in `torment.toml`), which rules from scratch with the same tools and more research steps. The log notes each escalation. |
 | `[[world.wiki]]` | Reference wikis the referee may consult: `id`, `name`, `api` (the MediaWiki `api.php` URL, https only) and optionally `about`. The referee gets `wiki_search` and `wiki_page`, limited to these sites; pages are cached in the database. See below. |
+| `faction_hours` | Hours of world time between faction turns (default 24). See `[[faction]]`. |
+| `director` | The story director's intensity: `"off"` (the default), `"light"` (a look every 8 world hours, at most one action), `"medium"` (every 3 hours, two) or `"heavy"` (every hour, three). See below. |
 | `catalogs` | Catalog files to load, relative to the world file: `["catalogs/powers.toml"]`. See `[[entry]]`. Only `tn import` reads files; the definition stored with the world includes their entries. |
 
 ```toml
@@ -48,6 +50,18 @@ name = "Coppermind"
 api = "https://coppermind.net/w/api.php"
 about = "The Cosmere wiki: magic systems, people and places."
 ```
+
+### The director
+
+With `director` set, a story-planning model (the `director` role in
+`torment.toml`, or the narrator's) looks at the whole world every so often:
+everyone's situation, goals and quests, what happened lately, factions' plans,
+and whose stories have been read. It nudges with the same levers you have:
+an event at a place that everyone there perceives (a storm, a knock at the
+door), a whisper to a character, a new character whose goals cut across
+others', a quest from the world file, or a new goal. It keeps private notes
+between looks. Everything it does is logged as a Meta event from the
+director, so you can tell what was planned from what emerged.
 
 ## `[[region]]`
 
@@ -196,6 +210,27 @@ Character props:
 All of these can change during a story: characters can try to hide, the
 referee rules on searches, spells and noises, and watchers can reveal someone
 when a condition is met.
+
+## `[[faction]]`
+
+A group that acts offscreen on its own clock (design §12.1): a guild, a gang,
+a court. Each turn it reads what its members perceived since its last turn,
+updates its private plan, and acts: up to three offscreen events (facts at a
+place or region, such as "the Guild raised the bridge toll", which the referee
+and the worldbuilder see when someone gets there), word to its members (they
+receive it as a message), and now and then a new person on the road for
+players to meet. Turns use the `faction` role (or the worldbuilder's model).
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `name` | Required. |
+| `description` | What it is. |
+| `goals` | What it wants. |
+| `resources` | What it has to work with; it can change as it acts. |
+| `relationships` | How it stands with others. |
+| `plan` | Its private plan to start with. |
+| `members` | Character ids. What they perceive reaches the faction as reports, and they get its word. |
+| `every_hours` | Hours of world time between its turns; `[world] faction_hours` (24) otherwise. Its first turn comes at the start of the first run. |
 
 ## `[[channel]]`
 

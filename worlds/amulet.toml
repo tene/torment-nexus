@@ -329,6 +329,22 @@ id = "guild_stones"
 name = "the Guild's sending stones"
 description = "A pair of stones: whoever speaks into one is heard by whoever holds the other."
 
+# ---- Offscreen ----
+
+[[faction]]
+id = "guild"
+name = "The Merchants' Guild"
+description = "The valley's traders' guild, run from the city; Orla Penn is its factor here."
+goals = """
+Keep the silver amulet in the village until the Guild's buyer arrives, without
+a scandal. Keep the toll road and the market under the Guild's thumb.
+"""
+resources = "Money, Orla's ledgers and debts owed, Tobin's muscle, a courier to the city."
+relationships = "Wary of the shrine, which shelters people the Guild would rather see gone. Owed favours by Hollis."
+plan = "Have Tobin watch for anyone asking after the amulet. Send word to the city if a thief appears."
+members = ["orla", "tobin"]
+every_hours = 6
+
 [[watcher]]
 id = "amulet_at_tower"
 description = "The amulet reaches the hilltop tower."
