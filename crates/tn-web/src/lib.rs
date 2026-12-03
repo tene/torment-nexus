@@ -327,7 +327,15 @@ fn intent_text(i: &Intent) -> String {
     match i {
         Intent::Say { text, volume, .. } => format!("{} \"{text}\"", volume_verb(*volume)),
         Intent::Act { description } => description.clone(),
-        Intent::Wait { duration } => format!("wait {}s", duration.0 / 1000),
+        Intent::Wait { duration, until } => format!(
+            "wait {}s{}",
+            duration.0 / 1000,
+            if *until == tn_core::WaitUntil::Disturbed {
+                " unless disturbed"
+            } else {
+                ""
+            }
+        ),
         other => serde_json::to_value(other)
             .ok()
             .map(|v| v.to_string())

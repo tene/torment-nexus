@@ -122,6 +122,7 @@ async fn invisible_and_hidden_characters() {
     ]);
     let bram = ScriptedMind::new([Intent::Wait {
         duration: WorldDuration::secs(5),
+        until: tn_core::WaitUntil::Disturbed,
     }]);
     let mut minds: BTreeMap<EntityId, Arc<dyn Mind>> = BTreeMap::new();
     minds.insert("ivy".into(), Arc::new(ivy));

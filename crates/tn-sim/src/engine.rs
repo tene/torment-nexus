@@ -3,8 +3,9 @@
 //! Every character with a mind has a time it is next free. The engine picks the
 //! earliest; everyone due within the beat window acts in that beat. Actors at the
 //! same location are resolved together, so simultaneous actions are ruled as
-//! simultaneous. A perception that names a busy character, speaks to them or shouts
-//! wakes them early.
+//! simultaneous. Someone waiting wakes early on anything they perceive (or, if
+//! they wait "until disturbed", only on being named, spoken to, shouted at or
+//! messaged); someone busy with an action wakes only on being disturbed.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -135,6 +136,8 @@ pub struct Engine {
     now: WorldTime,
     beats: u64,
     events: broadcast::Sender<Event>,
+    /// How each character who chose to wait is waiting.
+    waiting: BTreeMap<EntityId, tn_core::WaitUntil>,
     /// `set_prop` watchers that have fired in this run.
     fired: std::collections::BTreeSet<String>,
 }
@@ -187,6 +190,7 @@ impl Engine {
             beats: 0,
             events,
             fired: Default::default(),
+            waiting: Default::default(),
         })
     }
 
@@ -333,6 +337,7 @@ impl Engine {
             if let Some(l) = loc {
                 draft = draft.at(l);
             }
+            self.wake(&perceptions, &[], &after);
             self.write(draft, perceptions).await?;
             tracing::info!(watcher = %description, "watcher set a property");
         }
@@ -504,7 +509,7 @@ impl Engine {
     }
 
     /// If `who` is on the way through an exit, bring them to its far end.
-    async fn arrive(&self, who: &EntityId) -> Result<(), SimError> {
+    async fn arrive(&mut self, who: &EntityId) -> Result<(), SimError> {
         let (_, state) = self.store.head_state(self.branch).await?;
         let Some(exit) = state
             .get(who)
@@ -543,6 +548,8 @@ impl Engine {
             character: who.clone(),
             message: e.to_string(),
         })?;
+        let perceptions = crate::perceive::arrival(&after, who, &from);
+        self.wake(&perceptions, &[who], &after);
         let summary = format!(
             "{} arrives at {} from {from}",
             name_of(&after, who),
@@ -561,7 +568,7 @@ impl Engine {
             )
             .at(dest)
             .by(who.clone()),
-            crate::perceive::arrival(&after, who, &from),
+            perceptions,
         )
         .await?;
         Ok(())
@@ -660,6 +667,14 @@ impl Engine {
                 .get(&s.actor)
                 .copied()
                 .unwrap_or(WorldDuration::minutes(1));
+            match s.intent {
+                tn_core::Intent::Wait { until, .. } => {
+                    self.waiting.insert(s.actor.clone(), until);
+                }
+                _ => {
+                    self.waiting.remove(&s.actor);
+                }
+            }
             self.busy
                 .insert(s.actor.clone(), self.now + d.max(WorldDuration::secs(1)));
         }
@@ -748,11 +763,13 @@ impl Engine {
                 .and_then(|e| e.name.split_whitespace().next())
                 .unwrap_or("");
             let text = &p.text;
-            if (!first.is_empty() && text.contains(first))
+            let disturbed = (!first.is_empty() && text.contains(first))
                 || p.channel == tn_core::Sense::Message
                 || text.contains(" to you")
-                || text.contains("shout")
-            {
+                || text.contains("shout");
+            let noticed = p.channel != tn_core::Sense::Proprioception
+                && self.waiting.get(&p.observer) == Some(&tn_core::WaitUntil::Anything);
+            if disturbed || noticed {
                 tracing::debug!(character = %p.observer, "interrupted");
                 self.busy
                     .insert(p.observer.clone(), self.now + WorldDuration::secs(1));

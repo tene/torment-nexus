@@ -449,7 +449,7 @@ fn fast_path_with(
                 5,
             )
         }
-        Intent::Wait { duration } => {
+        Intent::Wait { duration, .. } => {
             let d = WorldDuration(duration.0.clamp(10_000, 2 * 3_600_000));
             Fast::Done(vec![], d)
         }

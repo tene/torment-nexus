@@ -98,6 +98,7 @@ impl Mind for ScriptedMind {
             .pop_front()
             .unwrap_or(Intent::Wait {
                 duration: self.idle,
+                until: tn_core::WaitUntil::Anything,
             });
         Ok(TurnOutput::intent(intent))
     }
@@ -247,8 +248,8 @@ pub fn mind_tools(private: bool) -> Vec<ToolDef> {
     ));
     out.push(tool(
         "wait",
-        "Let time pass.",
-        json!({"minutes": {"type": "number", "description": "How long, in minutes."}}),
+        "Let time pass. You'll be woken early if something happens: by default anything you notice (someone coming or going, talk, movement); with until = \"disturbed\", only if someone speaks to you, says your name, shouts or messages you (for sleeping, or keeping still through a busy room).",
+        json!({"minutes": {"type": "number", "description": "The longest you'll wait, in minutes."}, "until": {"type": "string", "enum": ["anything", "disturbed"], "description": "What wakes you early. Default anything."}}),
         &["minutes"],
     ));
     out
@@ -345,6 +346,10 @@ pub fn intent_from_tool(name: &str, input: &Value) -> Result<Intent, String> {
             let m = input.get("minutes").and_then(Value::as_f64).unwrap_or(5.0);
             Intent::Wait {
                 duration: WorldDuration::millis((m.clamp(0.0, 240.0) * 60_000.0) as i64),
+                until: match arg(input, "until") {
+                    Some("disturbed") => tn_core::WaitUntil::Disturbed,
+                    _ => tn_core::WaitUntil::Anything,
+                },
             }
         }
         other => return Err(format!("unknown tool {other}")),
@@ -688,6 +693,7 @@ impl Mind for LlmMind {
             records,
             intent: Intent::Wait {
                 duration: WorldDuration::minutes(1),
+                until: tn_core::WaitUntil::Anything,
             },
             call: None,
         })

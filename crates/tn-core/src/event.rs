@@ -199,11 +199,25 @@ pub enum Intent {
     },
     Wait {
         duration: WorldDuration,
+        /// What ends the wait early.
+        #[serde(default)]
+        until: WaitUntil,
     },
     Message {
         channel: EntityId,
         text: String,
     },
+}
+
+/// What wakes a waiting character before their time is up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitUntil {
+    /// Anything they perceive: someone arriving or leaving, speech, an action.
+    #[default]
+    Anything,
+    /// Only being disturbed: addressed, named, shouted at or messaged.
+    Disturbed,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,6 +369,7 @@ mod tests {
             }),
             EventKind::Intent(Intent::Wait {
                 duration: WorldDuration::secs(5),
+                until: WaitUntil::Disturbed,
             }),
             EventKind::Meta(MetaEvent::Whisper {
                 to: "mara".into(),
