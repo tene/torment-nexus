@@ -1072,8 +1072,19 @@ impl Resolver {
                     })
                     .map(|o| o.name.clone())
                     .collect();
+                let rules: Vec<String> = c
+                    .props
+                    .get(crate::choices::RULES)
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(|r| format!("\n    - {r}"))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 actors.push_str(&format!(
-                    "{} [{}]\n  Looks: {}\n  Knows by name: {}\n  Sheet: {}\n  Carrying: {}\n",
+                    "{} [{}]\n  Looks: {}\n  Knows by name: {}\n  Sheet: {}{}\n  Carrying: {}\n",
                     c.name,
                     c.id,
                     description(c),
@@ -1083,6 +1094,11 @@ impl Resolver {
                         known.join(", ")
                     },
                     c.prop_str("sheet").unwrap_or("").trim(),
+                    if rules.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n  Rules for their abilities:{}", rules.concat())
+                    },
                     if carried.is_empty() {
                         "nothing".into()
                     } else {

@@ -177,6 +177,7 @@ fn describe(reason: &tn_sim::StopReason) -> String {
         Until => "time limit reached".into(),
         NoActors => "nobody left to act".into(),
         Stopped => "paused".into(),
+        AwaitingChoices => "waiting for you to make a choice (see Progress)".into(),
     }
 }
 

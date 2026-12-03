@@ -33,6 +33,7 @@ paragraph.
 | `dice` | When the referee rolls: `"never"`, `"discretion"` (when an outcome is genuinely uncertain; the default) or `"contested"` (every opposed or uncertain attempt). Rolls are recorded in the log, and the referee must honour them. |
 | `chooser` | Who makes development choices: `"agent"` (the character's own mind; the default), `"human"` (you, on the Progress and choices page), or `"agent_proposes"` (the mind picks and explains, you confirm or change it). A choice or a character's `chooser` prop can override it. |
 | `levels`, `level_up` | XP needed for each level after the first (`[100, 300, 600]`), and a `[[choice]]` id offered on each level gained. Characters' `level` prop follows their `xp`. |
+| `catalogs` | Catalog files to load, relative to the world file: `["catalogs/powers.toml"]`. See `[[entry]]`. Only `tn import` reads files; the definition stored with the world includes their entries. |
 
 ## `[[region]]`
 
@@ -139,7 +140,7 @@ everyday objects into being when someone reaches for them.
 | Field | Meaning |
 | --- | --- |
 | `id`, `name` | Required. |
-| `in` | Starting location id. Required. |
+| `in` | Starting location id. Required, unless the character has a `build`. |
 | `description` | What others see: build, clothes, manner. Its first clause is how strangers see them, so start with a short look: "A wiry woman in a travel-stained green cloak, ...". Required. |
 | `looks` | Optional short look for strangers, overriding the first clause of the description. |
 | `sheet` | Who they are and what they can do: background, personality, skills, limits, what they carry and why. Only their own mind sees it. |
@@ -147,7 +148,26 @@ everyday objects into being when someone reaches for them.
 | `knows` | Ids of characters they already know by name. Everyone else is a stranger until introduced. Villagers know each other; newcomers know nobody. |
 | `mind` | `"player"` (the default: a main character with private notes and memory), `"npc"` (a lighter supporting character), or `"none"` (never acts on their own). |
 | `model` | Optional model profile from `torment.toml`, overriding the default for this character. |
+| `build` | Create this character from catalogs before they enter the story: `{ points = 20, sections = ["drawbacks", "powers", "perks"] }`. See below. |
 | `props` | Optional extra properties; see below. |
+
+### Building a character
+
+A character with a `build` waits outside the world while their author makes
+each section, in order. Each section is a `[[choice]]`. Budget sections share
+the build's `points` (the section's own `budget` is ignored): drawbacks with a
+negative cost add to the pool, and points not spent carry over, so put
+drawbacks first. Later sections see what earlier ones picked. Only options the
+character could take are offered (requirements met, nothing excluded).
+
+The author is the `chooser`: by default the character's own mind, asked out of
+character as their author; with `"human"` you make each section on the
+Progress and choices page, and the run pauses ("waiting for you to make a
+choice") until nobody else can act. When every section is made, the character
+enters the story: at `in` if given, otherwise where the worldbuilder places
+them, consistent with their picks, with a line for their sheet about their
+starting situation (a cover identity, ties, what they know). Without a
+worldbuilder model they start at the first location.
 
 Character props:
 
@@ -260,6 +280,7 @@ checked in code, and a bad pick comes back to the mind with the reason.
 | `generate`, `about` | Have a model propose this many more options, grounded in what the character has actually done, of the kind `about` describes ("a thief's perk"). |
 | `takes_minutes` | An in-character choice (training, meditation) takes this long in the world; otherwise it takes no time. |
 | `chooser` | Overrides the world's `chooser` for this choice. |
+| `from`, `tags` | Also offer the catalog entries in this category (`"perk"`), only those with one of these `tags` if given. |
 
 Picked options go on the sheet and in the character's `perks`, so the referee
 sees them and later `requires` and `excludes` can refer to them. Each choice
@@ -282,6 +303,38 @@ name = "Fire Affinity"
 description = "Resistant to heat; fire spells cost half."
 excludes = ["frost-affinity"]
 ```
+
+## `[[entry]]`: catalogs
+
+A catalog is anything pickable: powers, perks, skills, spells, drawbacks,
+missions. Entries go in the world file as `[[entry]]` tables or in catalog
+files listed in `[world] catalogs`, which hold only `[[entry]]` tables. An
+entry has the fields of a `[[choice.option]]`, plus:
+
+| Field | Meaning |
+| --- | --- |
+| `category` | What kind of thing it is; a choice's `from` offers one category. |
+| `tags` | Labels a choice can filter on. |
+| `rules` | Rules text the referee uses for whoever has it ("Flies at running speed, an hour a day at most."). |
+| `quest` | A `[[quest]]` id it gives (a mission). |
+| `give` | An `[[item]]` id handed to whoever picks it. |
+
+```toml
+[[entry]]
+id = "fire-affinity"
+name = "Fire Affinity"
+category = "perk"
+cost = 2
+requires = ["level>=3"]
+excludes = ["frost-affinity"]
+description = "Fire bends to you."
+sheet = "Fire Affinity: resistant to heat; fire spells cost you half."
+rules = "Ordinary flames don't burn them; their fire spells take half the effort."
+```
+
+The engine provides the format; catalogs themselves come from you. A
+choose-your-own-adventure character sheet maps onto it: one category per
+section, drawbacks with negative costs, missions as entries that give quests.
 
 ## `[[rulebook]]`
 

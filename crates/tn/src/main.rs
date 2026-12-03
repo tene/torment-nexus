@@ -251,9 +251,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Import { file } => {
-            let text = std::fs::read_to_string(&file)
-                .with_context(|| format!("reading {}", file.display()))?;
-            let wf = tn_world::WorldFile::parse(&text)?;
+            let wf = tn_world::WorldFile::load(&file)?;
             let (world, branch) = tn_world::import(&store, &wf).await?;
             println!(
                 "Imported \"{}\" as world {} (branch main: {}).",

@@ -20,6 +20,8 @@ pub const CHOSEN: &str = "chosen";
 pub const PERKS: &str = "perks";
 pub const SKILLS: &str = "skills";
 pub const LEVEL: &str = "level";
+/// Rules text from what a character picked, for the referee.
+pub const RULES: &str = "rules";
 
 /// How picks are made.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -57,6 +59,13 @@ pub struct Pending {
     /// What the mind proposed, for a human to confirm.
     #[serde(default)]
     pub proposal: Option<Pick>,
+    /// Quests the options give, as they go on the character, by quest id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quests: BTreeMap<String, Value>,
+    /// A section of character creation (design §11.3): its budget is the
+    /// creation pool, which picking spends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub build: bool,
 }
 
 impl Pending {
@@ -76,7 +85,23 @@ impl Pending {
             chooser,
             takes_minutes: def.takes_minutes,
             proposal: None,
+            quests: BTreeMap::new(),
+            build: false,
         }
+    }
+
+    /// Fill in what the options' quests look like on a character.
+    pub fn with_quests(mut self, wf: &tn_world::WorldFile) -> Self {
+        for o in &self.options {
+            if let Some(q) = o
+                .quest
+                .as_ref()
+                .and_then(|q| wf.quests.iter().find(|x| &x.id == q))
+            {
+                self.quests.insert(q.id.clone(), q.entry(&wf.watchers));
+            }
+        }
+        self
     }
 
     /// The rules in a sentence.
@@ -146,6 +171,21 @@ fn strings(e: &Entity, key: &str) -> Vec<String> {
 
 fn number(e: &Entity, key: &str) -> i64 {
     e.props.get(key).and_then(Value::as_i64).unwrap_or(0)
+}
+
+/// The options `e` could take: not already had, and with every requirement
+/// met or among the other options.
+pub fn eligible(e: &Entity, options: Vec<OptionDef>) -> Vec<OptionDef> {
+    let have = strings(e, PERKS);
+    let ids: Vec<String> = options.iter().map(|o| o.id.clone()).collect();
+    options
+        .into_iter()
+        .filter(|o| {
+            !have.contains(&o.id)
+                && o.requires.iter().all(|r| ids.contains(r) || meets(e, r))
+                && !o.excludes.iter().any(|x| have.contains(x))
+        })
+        .collect()
 }
 
 /// Whether `e` meets a requirement: an option id they have, or "level>=N",
@@ -276,6 +316,15 @@ pub fn apply(
         .cloned()
         .unwrap_or_default();
     let mut names = Vec::new();
+    let mut rules = strings(e, RULES);
+    let mut quests = e
+        .props
+        .get(crate::watchers::QUESTS)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut gives = Vec::new();
+    let mut spent = 0;
     match &c.rule {
         Rule::Points { .. } => {
             for (o, n) in pick.points.iter().filter(|(_, n)| **n > 0) {
@@ -305,6 +354,20 @@ pub fn apply(
                 let opt = c.options.iter().find(|x| &x.id == o).expect("validated");
                 perks.push(opt.id.clone());
                 names.push(opt.name.clone());
+                spent += opt.cost;
+                if let Some(r) = opt.rules.as_deref().filter(|r| !r.trim().is_empty()) {
+                    rules.push(format!("{}: {}", opt.name, r.trim()));
+                }
+                if let Some(q) = opt.quest.as_ref().and_then(|q| c.quests.get(q))
+                    && let Some(id) = &opt.quest
+                {
+                    quests.entry(id.clone()).or_insert_with(|| q.clone());
+                }
+                if let Some(g) = &opt.give
+                    && state.get(&g.as_str().into()).is_some()
+                {
+                    gives.push(g.clone());
+                }
                 let text = opt
                     .sheet
                     .as_deref()
@@ -355,6 +418,31 @@ pub fn apply(
         Rule::Points { .. } => ops.push(set(SKILLS, Value::Object(skills))),
         _ => ops.push(set(PERKS, json!(perks))),
     }
+    if rules != strings(e, RULES) {
+        ops.push(set(RULES, json!(rules)));
+    }
+    if !quests.is_empty()
+        && e.props.get(crate::watchers::QUESTS) != Some(&Value::Object(quests.clone()))
+    {
+        ops.push(set(crate::watchers::QUESTS, Value::Object(quests)));
+    }
+    if c.build
+        && let Some(mut b) = e.props.get(crate::creation::BUILD).cloned()
+    {
+        let left = b.get("left").and_then(Value::as_i64).unwrap_or(0);
+        let next = b.get("next").and_then(Value::as_i64).unwrap_or(0);
+        if matches!(c.rule, Rule::Budget { .. }) {
+            b["left"] = json!(left - spent);
+        }
+        b["next"] = json!(next + 1);
+        ops.push(set(crate::creation::BUILD, b));
+    }
+    for g in gives {
+        ops.push(StateOp::MoveTo {
+            entity: g.as_str().into(),
+            container: who.clone(),
+        });
+    }
     Ok((ops, names.join(", ")))
 }
 
@@ -392,6 +480,17 @@ pub fn offer(
     options: Vec<OptionDef>,
     chooser: Chooser,
 ) -> Option<(Vec<StateOp>, String)> {
+    let p = Pending::new(def, options, chooser);
+    offer_pending(state, who, p)
+}
+
+/// Add `p` to `who`'s waiting choices, under a fresh id. Returns the ops and
+/// the id.
+pub fn offer_pending(
+    state: &WorldState,
+    who: &EntityId,
+    p: Pending,
+) -> Option<(Vec<StateOp>, String)> {
     let e = state.get(who)?;
     let mut waiting = e
         .props
@@ -399,14 +498,17 @@ pub fn offer(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let taken = strings(e, CHOSEN).len();
+    let taken = e
+        .props
+        .get(CHOSEN)
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
     let mut n = waiting.len() + taken + 1;
-    let mut id = format!("{}_{n}", def.id);
+    let mut id = format!("{}_{n}", p.def);
     while waiting.contains_key(&id) {
         n += 1;
-        id = format!("{}_{n}", def.id);
+        id = format!("{}_{n}", p.def);
     }
-    let p = Pending::new(def, options, chooser);
     waiting.insert(id.clone(), serde_json::to_value(&p).ok()?);
     Some((
         vec![StateOp::SetProp {

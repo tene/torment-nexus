@@ -146,6 +146,11 @@ prefetching places near idle characters with spare budget.
   confirm). Not yet: referee review of picks, expiry to a default.
 - Development choices: pending choices, the `choose` tool, validation and
   approval, generated options (§11.2).
+- Done: catalogs (`[[entry]]` in the world file or catalog files), choices
+  offering catalog categories, grants (sheet, rules for the referee, quests,
+  items), point-buy character creation in ordered sections sharing one pool,
+  made by the character's mind as author or by a human, and insertion placed
+  by the worldbuilder. Not yet: saving generated options to a catalog.
 - Catalogs and point-buy character creation with an insertion step (§11.3).
 - Human-as-chooser for development choices in the UI (§11.2).
 - Second test scenario: a contained spaceship with three characters whose goals

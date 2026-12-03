@@ -56,6 +56,18 @@ pub struct WorldFile {
     pub quests: Vec<QuestDef>,
     #[serde(default, rename = "choice")]
     pub choices: Vec<ChoiceDef>,
+    /// Pickable things for choices and character creation (design §11.3),
+    /// listed here or loaded from the files in `world.catalogs`.
+    #[serde(default, rename = "entry")]
+    pub catalog: Vec<OptionDef>,
+}
+
+/// A catalog file: `[[entry]]` tables, the same shape as a choice's options.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogFile {
+    #[serde(default, rename = "entry")]
+    pub entries: Vec<OptionDef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -90,6 +102,10 @@ pub struct WorldMeta {
     /// A choice id offered on each level gained.
     #[serde(default)]
     pub level_up: Option<String>,
+    /// Catalog files to load, relative to the world file (design §11.3).
+    /// Read by `WorldFile::load`; empty in a stored definition.
+    #[serde(default)]
+    pub catalogs: Vec<String>,
 }
 
 /// Who makes a development choice (design §11.2).
@@ -128,6 +144,20 @@ pub struct OptionDef {
     /// Option ids it can't be taken with.
     #[serde(default)]
     pub excludes: Vec<String>,
+    /// In a catalog: what kind of thing it is ("power", "perk", "drawback").
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Rules text the referee uses for whoever has it.
+    #[serde(default)]
+    pub rules: Option<String>,
+    /// A quest it gives (a mission).
+    #[serde(default)]
+    pub quest: Option<String>,
+    /// An item it gives.
+    #[serde(default)]
+    pub give: Option<String>,
 }
 
 fn one() -> i64 {
@@ -166,6 +196,44 @@ pub struct ChoiceDef {
     pub takes_minutes: Option<i64>,
     #[serde(default)]
     pub chooser: Option<Chooser>,
+    /// Also offer the catalog entries in this category whose requirements the
+    /// character meets.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// With `from`: only entries with at least one of these tags.
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+impl ChoiceDef {
+    /// The fixed options, then the matching catalog entries.
+    pub fn all_options(&self, catalog: &[OptionDef]) -> Vec<OptionDef> {
+        let mut out = self.options.clone();
+        if let Some(cat) = &self.from {
+            for e in catalog {
+                if e.category.as_deref() == Some(cat.as_str())
+                    && (self.tags.is_empty() || e.tags.iter().any(|t| self.tags.contains(t)))
+                    && !out.iter().any(|o| o.id == e.id)
+                {
+                    out.push(e.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// CYOA-style creation (design §11.3): before entering the world, the
+/// character makes these choices in order, sharing one pool of points, and is
+/// then placed in the world.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildDef {
+    /// Points shared by every budget section; drawbacks add to them.
+    #[serde(default)]
+    pub points: i64,
+    /// Choice ids, made in this order.
+    pub sections: Vec<String>,
 }
 
 /// When the referee rolls dice (design §8.2).
@@ -418,8 +486,13 @@ pub struct CharacterDef {
     /// What they want. Visible only to this character's mind.
     #[serde(default)]
     pub goals: String,
-    #[serde(rename = "in")]
+    /// Where they start. A character with `build` can leave it out, to be
+    /// placed by the worldbuilder once built.
+    #[serde(rename = "in", default)]
     pub location: String,
+    /// Build this character from catalogs before they enter the world.
+    #[serde(default)]
+    pub build: Option<BuildDef>,
     /// A short look others see before they know the name ("a wiry woman in a
     /// green cloak"). Defaults to the first clause of the description.
     #[serde(default)]
@@ -599,6 +672,23 @@ impl WorldFile {
         Ok(wf)
     }
 
+    /// Read a world file, with the catalog files it names (relative to it).
+    pub fn load(path: &std::path::Path) -> Result<Self, WorldError> {
+        let read = |p: &std::path::Path| {
+            std::fs::read_to_string(p)
+                .map_err(|e| WorldError::Invalid(format!("reading {}: {e}", p.display())))
+        };
+        let mut wf: WorldFile = toml::from_str(&read(path)?)?;
+        let dir = path.parent().unwrap_or(std::path::Path::new("."));
+        for c in std::mem::take(&mut wf.world.catalogs) {
+            let file: CatalogFile = toml::from_str(&read(&dir.join(&c))?)
+                .map_err(|e| WorldError::Invalid(format!("catalog {c}: {e}")))?;
+            wf.catalog.extend(file.entries);
+        }
+        wf.validate()?;
+        Ok(wf)
+    }
+
     pub fn start_time(&self) -> WorldTime {
         WorldTime::EPOCH + WorldDuration::secs(self.world.start_secs)
     }
@@ -675,6 +765,12 @@ impl WorldFile {
         }
         for c in &self.characters {
             add(&c.id)?;
+            if c.location.is_empty() && c.build.is_none() {
+                return Err(WorldError::Invalid(format!(
+                    "character {} needs a location (in), unless it has a build",
+                    c.id
+                )));
+            }
         }
         // Folding the ops checks every reference and containment.
         let mut state = WorldState::new();
@@ -860,8 +956,14 @@ impl WorldFile {
             if modes.iter().filter(|m| **m).count() > 1 {
                 return bad("use only one of pick, points and budget".into());
             }
-            if c.options.is_empty() && c.generate.is_none() {
-                return bad("needs options or generate".into());
+            if c.options.is_empty() && c.generate.is_none() && c.from.is_none() {
+                return bad("needs options, from (a catalog category) or generate".into());
+            }
+            if let Some(cat) = &c.from
+                && c.generate.is_none()
+                && c.all_options(&self.catalog).is_empty()
+            {
+                return bad(format!("no catalog entries in category {cat}"));
             }
             let mut seen = BTreeSet::new();
             for o in &c.options {
@@ -869,6 +971,65 @@ impl WorldFile {
                     return bad(format!("duplicate or empty option id {:?}", o.id));
                 }
             }
+        }
+        let mut entries = BTreeSet::new();
+        for e in &self.catalog {
+            if e.id.is_empty() || !entries.insert(e.id.as_str()) {
+                return Err(WorldError::Invalid(format!(
+                    "duplicate or empty catalog entry id {:?}",
+                    e.id
+                )));
+            }
+        }
+        for (o, whose) in self
+            .catalog
+            .iter()
+            .map(|o| (o, "catalog".to_owned()))
+            .chain(
+                self.choices
+                    .iter()
+                    .flat_map(|c| c.options.iter().map(|o| (o, format!("choice {}", c.id)))),
+            )
+        {
+            if let Some(q) = &o.quest
+                && !self.quests.iter().any(|x| &x.id == q)
+            {
+                return Err(WorldError::Invalid(format!(
+                    "{whose}: {} gives unknown quest {q}",
+                    o.id
+                )));
+            }
+            if let Some(g) = &o.give
+                && !self.items.iter().any(|i| &i.id == g)
+            {
+                return Err(WorldError::Invalid(format!(
+                    "{whose}: {} gives unknown item {g}",
+                    o.id
+                )));
+            }
+        }
+        for c in &self.characters {
+            if let Some(b) = &c.build {
+                if !c.location.is_empty() && !self.locations.iter().any(|l| l.id == c.location) {
+                    return Err(WorldError::Invalid(format!(
+                        "character {} starts in unknown location {}",
+                        c.id, c.location
+                    )));
+                }
+                for s in &b.sections {
+                    if !self.choices.iter().any(|x| &x.id == s) {
+                        return Err(WorldError::Invalid(format!(
+                            "character {} builds with unknown choice {s}",
+                            c.id
+                        )));
+                    }
+                }
+            }
+        }
+        if !self.world.catalogs.is_empty() {
+            return Err(WorldError::Invalid(
+                "catalogs are files next to the world file; load it with WorldFile::load".into(),
+            ));
         }
         if let Some(l) = &self.world.level_up
             && !self.choices.iter().any(|c| &c.id == l)
@@ -1028,11 +1189,20 @@ impl WorldFile {
             if !quests.is_empty() {
                 props.insert("quests".into(), Value::Object(quests));
             }
+            if let Some(b) = &c.build {
+                props.insert(
+                    "build".into(),
+                    json!({"points": b.points, "left": b.points, "sections": b.sections, "next": 0,
+                           "start": (!c.location.is_empty()).then_some(&c.location)}),
+                );
+            }
             ops.push(StateOp::Create {
                 id: c.id.as_str().into(),
                 kind: EntityKind::Character,
                 name: c.name.clone(),
-                container: Some(c.location.as_str().into()),
+                // Someone still to be built waits outside the world.
+                container: (c.build.is_none() && !c.location.is_empty())
+                    .then(|| c.location.as_str().into()),
                 props,
             });
         }
@@ -1100,6 +1270,81 @@ mod tests {
     use super::*;
 
     const AMULET: &str = include_str!("../../../worlds/amulet.toml");
+
+    #[test]
+    fn catalogs_load_from_files_and_feed_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("cat")).unwrap();
+        std::fs::write(
+            dir.path().join("cat/powers.toml"),
+            r#"
+[[entry]]
+id = "flight"
+name = "Flight"
+category = "power"
+cost = 4
+tags = ["mover"]
+
+[[entry]]
+id = "brute"
+name = "Brute"
+category = "power"
+cost = 3
+tags = ["brute"]
+"#,
+        )
+        .unwrap();
+        let world = r#"
+[world]
+name = "Test"
+catalogs = ["cat/powers.toml"]
+
+[[location]]
+id = "yard"
+name = "Yard"
+description = "A yard."
+
+[[character]]
+id = "ash"
+name = "Ash"
+description = "A stranger."
+build = { points = 5, sections = ["movers"] }
+
+[[choice]]
+id = "movers"
+prompt = "Pick a movement power."
+from = "power"
+tags = ["mover"]
+"#;
+        std::fs::write(dir.path().join("w.toml"), world).unwrap();
+        let wf = WorldFile::load(&dir.path().join("w.toml")).unwrap();
+        assert!(wf.world.catalogs.is_empty());
+        assert_eq!(wf.catalog.len(), 2);
+        let opts: Vec<String> = wf.choices[0]
+            .all_options(&wf.catalog)
+            .into_iter()
+            .map(|o| o.id)
+            .collect();
+        assert_eq!(opts, ["flight"]);
+        // The catalog is part of the stored definition.
+        let back: WorldFile = serde_json::from_str(&serde_json::to_string(&wf).unwrap()).unwrap();
+        assert_eq!(back, wf);
+        // Parsing alone can't read the files.
+        assert!(WorldFile::parse(world).is_err());
+        // A built character waits outside the world.
+        let mut state = WorldState::new();
+        state.apply_all(&wf.to_ops()).unwrap();
+        let ash = state.get(&"ash".into()).unwrap();
+        assert_eq!(ash.container, None);
+        assert_eq!(ash.props["build"]["left"], json!(5));
+        // Without a build, a character needs a place.
+        let bad = world
+            .replace("catalogs = [\"cat/powers.toml\"]", "")
+            .replace("build = { points = 5, sections = [\"movers\"] }", "")
+            .replace("from = \"power\"\ntags = [\"mover\"]", "generate = 1");
+        let err = WorldFile::parse(&bad).unwrap_err().to_string();
+        assert!(err.contains("needs a location"), "{err}");
+    }
 
     #[test]
     fn rulebooks_parse_and_chunk() {

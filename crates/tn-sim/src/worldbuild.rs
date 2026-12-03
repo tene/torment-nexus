@@ -52,6 +52,16 @@ pub struct Built {
     pub calls: Vec<LlmCallId>,
 }
 
+/// Where a new character enters the world.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Placement {
+    pub location: EntityId,
+    /// How they come to be there, as others nearby see it.
+    pub arrival: String,
+    /// Their starting situation, for their sheet.
+    pub situation: String,
+}
+
 #[derive(Clone)]
 pub struct Worldbuilder {
     gateway: Arc<Gateway>,
@@ -483,6 +493,89 @@ impl Worldbuilder {
             .map(|t| t.trim().to_owned())
             .filter(|t| !t.is_empty())
             .map(|t| (t, call)))
+    }
+
+    /// Choose where a newly built character enters the world (design §11.3),
+    /// consistent with what they picked: one of `places` (id, name, what it
+    /// is), how they come to be there, and a line for their sheet about their
+    /// starting situation (a cover identity, ties, what they know).
+    pub async fn place(
+        &self,
+        who: &Entity,
+        places: &[(EntityId, String, String)],
+    ) -> Result<(Option<Placement>, LlmCallId), LlmError> {
+        let role = ROLES
+            .iter()
+            .find(|r| self.gateway.profile_for_role(r).is_some())
+            .ok_or_else(|| LlmError::UnknownRole("worldbuild".into()))?;
+        let ctx = CallContext {
+            role: (*role).into(),
+            ..self.ctx.clone()
+        };
+        let ask = format!(
+            "A new character is entering the world.\n\n{} [{}]\nLooks: {}\nSheet:\n{}\n\nWhat they want:\n{}\n\n\
+             Places they could start:\n{}\n\nChoose where they enter, consistent with who they are and what they \
+             picked: somewhere they have a reason to be, with room for their goals to make trouble. Say how they \
+             come to be there (a sentence others nearby could see), and give them a starting situation for their \
+             sheet: a cover identity if they need one, ties to people or factions, what they know on arrival. \
+             Call insert_character once.",
+            who.name,
+            who.id,
+            description(who),
+            who.prop_str("sheet").unwrap_or("").trim(),
+            who.prop_str("goals").unwrap_or("").trim(),
+            places
+                .iter()
+                .map(|(id, name, what)| {
+                    let what: String = what.chars().take(200).collect();
+                    format!("- {name} [{id}]: {}", what.trim())
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let req = CompletionRequest::new()
+            .system_cached(self.system())
+            .user(ask)
+            .tool(ToolDef {
+                name: "insert_character".into(),
+                description: "Put the character into the world.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "location": {"type": "string", "description": "A place id from the list."},
+                        "arrival": {"type": "string", "description": "How they come to be there, as others nearby would see it."},
+                        "situation": {"type": "string", "description": "Their starting situation, for their sheet."}
+                    },
+                    "required": ["location", "arrival"]
+                }),
+            })
+            .max_tokens(1500);
+        let out = self.gateway.complete(&ctx, &req).await?;
+        let call = LlmCallId(out.id);
+        let placed = out
+            .response
+            .tool_uses()
+            .find(|(_, n, _)| *n == "insert_character")
+            .and_then(|(_, _, i)| {
+                let i = crate::resolver::unstring(i.clone());
+                let text = |k: &str| {
+                    i.get(k)
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned()
+                };
+                let location = EntityId::from(text("location").as_str());
+                places
+                    .iter()
+                    .any(|(id, _, _)| id == &location)
+                    .then(|| Placement {
+                        location,
+                        arrival: text("arrival"),
+                        situation: text("situation"),
+                    })
+            });
+        Ok((placed, call))
     }
 
     /// What the worldbuilder should know when building beyond `stub`: the

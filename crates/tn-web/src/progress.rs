@@ -65,7 +65,9 @@ async fn choices_page(
         let achievements = list(c.props.get(tn_sim::watchers::ACHIEVEMENTS));
         let quests = tn_sim::watchers::quest_lines(c);
         let waiting = choices::pending(c);
-        if level.is_none()
+        let build = tn_sim::creation::build_of(c);
+        if build.is_none()
+            && level.is_none()
             && xp.is_none()
             && perks.is_empty()
             && achievements.is_empty()
@@ -81,6 +83,15 @@ async fn choices_page(
             esc(&c.name)
         ));
         let mut facts = Vec::new();
+        if let Some(b) = &build {
+            facts.push(format!(
+                "Being created, not yet in the story: section {} of {}, {} of {} points left",
+                (b.next + 1).min(b.sections.len().max(1)),
+                b.sections.len(),
+                b.left,
+                b.points
+            ));
+        }
         if let Some(l) = level {
             facts.push(format!("Level {l}"));
         }

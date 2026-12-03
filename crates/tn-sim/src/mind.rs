@@ -37,6 +37,21 @@ pub struct TurnContext<'a> {
     pub last_seen: u64,
 }
 
+/// One section of building a character before they enter the world (design
+/// §11.3). The mind answers as the character's author, out of character.
+pub struct BuildTurn<'a> {
+    pub me: &'a tn_core::Entity,
+    /// The waiting choice's id.
+    pub id: &'a str,
+    pub choice: &'a crate::choices::Pending,
+    /// Points left in the creation pool.
+    pub left: i64,
+    /// What was picked in earlier sections.
+    pub earlier: Vec<String>,
+    /// Why the last attempt didn't work, when retrying.
+    pub feedback: Option<String>,
+}
+
 /// A mind's turn: private records (thoughts, notes) to write, then one intent.
 #[derive(Clone, Debug)]
 pub struct TurnOutput {
@@ -62,21 +77,37 @@ impl TurnOutput {
 pub trait Mind: Send + Sync {
     /// Called when this mind's character is due.
     async fn take_turn(&self, turn: TurnContext<'_>) -> Result<TurnOutput, SimError>;
+
+    /// Make one character-creation choice, as the character's author.
+    async fn build(&self, b: BuildTurn<'_>) -> Result<crate::choices::Pick, SimError> {
+        Err(SimError::Mind {
+            character: b.me.id.clone(),
+            message: "this mind can't build a character".into(),
+        })
+    }
 }
 
 /// Plays back a fixed list of intents, then waits. Records what it perceived on each
 /// turn so tests can check what reached it.
 pub struct ScriptedMind {
     script: Mutex<VecDeque<Intent>>,
+    builds: Mutex<VecDeque<crate::choices::Pick>>,
     idle: WorldDuration,
     /// Perception texts seen on each turn, in order.
     pub seen: Mutex<Vec<Vec<String>>>,
 }
 
 impl ScriptedMind {
+    /// Character-creation picks to make, in order.
+    pub fn with_builds(self, picks: impl IntoIterator<Item = crate::choices::Pick>) -> Self {
+        *self.builds.lock().unwrap() = picks.into_iter().collect();
+        self
+    }
+
     pub fn new(script: impl IntoIterator<Item = Intent>) -> Self {
         Self {
             script: Mutex::new(script.into_iter().collect()),
+            builds: Mutex::new(VecDeque::new()),
             idle: WorldDuration::minutes(1),
             seen: Mutex::new(Vec::new()),
         }
@@ -101,6 +132,17 @@ impl Mind for ScriptedMind {
                 until: tn_core::WaitUntil::Anything,
             });
         Ok(TurnOutput::intent(intent))
+    }
+
+    async fn build(&self, b: BuildTurn<'_>) -> Result<crate::choices::Pick, SimError> {
+        self.builds
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| SimError::Mind {
+                character: b.me.id.clone(),
+                message: "no build picks scripted".into(),
+            })
     }
 }
 
@@ -486,6 +528,81 @@ impl LlmMind {
 
 #[async_trait]
 impl Mind for LlmMind {
+    async fn build(&self, b: BuildTurn<'_>) -> Result<crate::choices::Pick, SimError> {
+        let me = b.me;
+        let field = |k: &str| me.prop_str(k).unwrap_or("").trim().to_owned();
+        let system = format!(
+            "You are the author of {name} [{id}], a character about to enter a shared, simulated story world \
+             where other agents play other characters. Before {name} enters, you build them from a catalog, \
+             one section at a time, like a choose-your-own-adventure character sheet. Choose what makes \
+             {name} a vivid, playable person who fits the concept and the world, with real strengths and real \
+             costs; not simply the strongest picks.\n\n\
+             The concept:\n{desc}\n{sheet}\n\nWhat they want:\n{goals}\n\nThe world:\n{rules}\n\nTone:\n{tone}",
+            name = me.name,
+            id = me.id,
+            desc = field("description"),
+            sheet = field("sheet"),
+            goals = field("goals"),
+            rules = self.config.rules.trim(),
+            tone = self.config.tone.trim(),
+        );
+        let mut user = String::new();
+        if !b.earlier.is_empty() {
+            user.push_str(&format!("Picked so far:\n{}\n\n", b.earlier.join("\n")));
+        }
+        if matches!(b.choice.rule, crate::choices::Rule::Budget { .. }) {
+            user.push_str(&format!(
+                "Points left: {}. Drawbacks (negative cost) add points; points you don't spend carry over to later sections.\n\n",
+                b.left
+            ));
+        }
+        user.push_str(&b.choice.describe(b.id));
+        if let Some(f) = &b.feedback {
+            user.push_str(&format!("\n\nYour last pick didn't work: {f}. Try again."));
+        }
+        user.push_str("\n\nMake this choice with the choose tool.");
+        let mut req = CompletionRequest::new()
+            .system_cached(system)
+            .user(user)
+            .tool(choose_tool())
+            .max_tokens(self.config.max_tokens);
+        if let Some(profile) = &self.config.profile {
+            req = req.profile(profile.clone());
+        }
+        let out = self.gateway.complete(&self.ctx, &req).await?;
+        let input = out
+            .response
+            .tool_uses()
+            .find(|(_, n, _)| *n == "choose")
+            .map(|(_, _, i)| crate::resolver::unstring(i.clone()))
+            .ok_or_else(|| SimError::Mind {
+                character: me.id.clone(),
+                message: "made no choice".into(),
+            })?;
+        let mut input = input;
+        if let Some(m) = input.as_object_mut() {
+            m.insert("choice".into(), json!(b.id));
+        }
+        match intent_from_tool("choose", &input) {
+            Ok(Intent::Choose {
+                picks,
+                points,
+                reasoning,
+                ..
+            }) => Ok(crate::choices::Pick {
+                picks,
+                points,
+                reasoning,
+                by: "agent".into(),
+            }),
+            Ok(_) => unreachable!("choose makes a Choose intent"),
+            Err(e) => Err(SimError::Mind {
+                character: me.id.clone(),
+                message: e,
+            }),
+        }
+    }
+
     async fn take_turn(&self, turn: TurnContext<'_>) -> Result<TurnOutput, SimError> {
         let p = turn.perspective;
         let system = self.system_prompt(p).await?;
