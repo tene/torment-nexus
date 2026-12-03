@@ -128,6 +128,9 @@ prefetching places near idle characters with spare budget.
 
 ## Phase 5: Rules, magic and progression
 
+- Done: built-in rulesets (narrative, d20, PbtA), dice as a resolver tool
+  with a per-world policy, rulebook documents with search, and a precedent
+  log. Still to do from this group: wiki tools and the review step.
 - Ruleset plugins (§8.2), dice as a resolver tool with a per-world policy.
 - Rules documents with retrieval, wiki tools with an allowlist and cache,
   precedent log (§8.3).

@@ -5,6 +5,7 @@
 pub mod cartographer;
 pub mod channels;
 pub mod describe;
+pub mod dice;
 pub mod engine;
 pub mod memory;
 pub mod mind;

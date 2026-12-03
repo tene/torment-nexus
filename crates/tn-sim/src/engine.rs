@@ -107,7 +107,9 @@ pub async fn launch(
         wf.world.tone.clone(),
         ctx.clone(),
     )
-    .with_improvise(wf.world.improvise);
+    .with_improvise(wf.world.improvise)
+    .with_mechanics(&wf)
+    .with_cache(Arc::new(store.clone()));
     let builder = crate::worldbuild::Worldbuilder::new(
         gateway.clone(),
         wf.world.rules.clone(),
@@ -1214,10 +1216,28 @@ impl Engine {
             })
             .collect();
         let lore = &lore[lore.len().saturating_sub(30)..];
+        let precedents: Vec<String> = self
+            .store
+            .events(
+                self.branch,
+                &EventQuery {
+                    kind_tag: Some("ruling".into()),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                EventKind::Ruling {
+                    question, answer, ..
+                } => Some(format!("Q: {question} A: {answer}")),
+                _ => None,
+            })
+            .collect();
 
         let res = self
             .resolver
-            .resolve(&state, loc, self.now, &intents, &recent, lore)
+            .resolve(&state, loc, self.now, &intents, &recent, lore, &precedents)
             .await?;
         // Busy times first, so a perception below can still interrupt someone who
         // chose to wait this beat.
@@ -1243,6 +1263,23 @@ impl Engine {
             .filter(|s| !matches!(s.intent, tn_core::Intent::Wait { .. }))
             .map(|s| &s.actor)
             .collect();
+        for (roll, reason, call) in res.rolls {
+            self.write(
+                EventDraft::new(
+                    self.now,
+                    EventKind::DiceRoll {
+                        expr: roll.detail,
+                        result: roll.total,
+                        reason,
+                    },
+                    Visibility::Referee,
+                )
+                .at(loc.clone())
+                .source(Source::Resolver { call }),
+                vec![],
+            )
+            .await?;
+        }
         for effect in res.effects {
             let caused = cause.get(&effect.actor).copied();
             let mut effect = effect;
@@ -1284,6 +1321,23 @@ impl Engine {
             }
             self.wake(&effect.perceptions, &acting, &state);
             self.write(d, effect.perceptions).await?;
+        }
+        for (question, answer, sources, call) in res.rulings {
+            self.write(
+                EventDraft::new(
+                    self.now,
+                    EventKind::Ruling {
+                        question,
+                        answer,
+                        sources,
+                    },
+                    Visibility::Referee,
+                )
+                .at(loc.clone())
+                .source(Source::Resolver { call }),
+                vec![],
+            )
+            .await?;
         }
         for (fact, call) in res.facts {
             self.write(

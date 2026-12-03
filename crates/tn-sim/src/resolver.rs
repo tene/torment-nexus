@@ -26,7 +26,9 @@ use crate::describe::{
 use crate::perceive;
 use crate::recognize;
 use crate::visibility;
-pub use tn_world::Improvise;
+pub use tn_world::{DicePolicy, Improvise, Ruleset};
+
+use crate::memory::EmbeddingCache;
 
 /// One intent submitted in a beat.
 #[derive(Clone, Debug)]
@@ -52,6 +54,10 @@ pub struct Resolution {
     pub effects: Vec<Effect>,
     pub durations: BTreeMap<EntityId, WorldDuration>,
     pub facts: Vec<(LoreFact, Option<LlmCallId>)>,
+    /// Dice the referee rolled, with its reason for each.
+    pub rolls: Vec<(crate::dice::Roll, String, Option<LlmCallId>)>,
+    /// New precedents: (question, answer, sources).
+    pub rulings: Vec<(String, String, Vec<String>, Option<LlmCallId>)>,
 }
 
 fn outcome_kind(
@@ -482,6 +488,17 @@ struct Ruling {
     outcomes: Vec<RulingOutcome>,
     #[serde(default)]
     facts: Vec<String>,
+    #[serde(default)]
+    rulings: Vec<Precedent>,
+}
+
+/// A ruling worth keeping, so later ones agree with it.
+#[derive(Debug, Deserialize)]
+struct Precedent {
+    question: String,
+    answer: String,
+    #[serde(default)]
+    sources: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -544,9 +561,42 @@ fn resolve_tool() -> ToolDef {
                         "required": ["actor", "result", "actor_text", "public_text", "duration_seconds"]
                     }
                 },
-                "facts": {"type": "array", "items": {"type": "string"}, "description": "New, lasting facts about the world you established while ruling (names, histories, details). Optional."}
+                "facts": {"type": "array", "items": {"type": "string"}, "description": "New, lasting facts about the world you established while ruling (names, histories, details). Optional."},
+                "rulings": {"type": "array", "description": "Non-obvious rulings later ones should agree with: how a power works, what something costs, what a skill allows. Optional.", "items": {"type": "object", "properties": {
+                    "question": {"type": "string", "description": "The general question, e.g. \"Can a Coinshot push on metal inside a person's body?\""},
+                    "answer": {"type": "string", "description": "The ruling and the reason."},
+                    "sources": {"type": "array", "items": {"type": "string"}, "description": "Rules passages or precedents it rests on. Optional."}
+                }, "required": ["question", "answer"]}}
             },
             "required": ["outcomes"]
+        }),
+    }
+}
+
+fn roll_tool() -> ToolDef {
+    ToolDef {
+        name: "roll".into(),
+        description: "Roll dice. Decide the difficulty before rolling, then honour the result."
+            .into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "expr": {"type": "string", "description": "Dice expression: NdM terms (keep highest/lowest with khK/klK) and numbers joined by + and -, e.g. \"d20+3\", \"2d6+1\", \"2d20kh1+5\"."},
+                "reason": {"type": "string", "description": "What the roll decides and what it needs, e.g. \"Ivy picks the lock, DC 15\"."}
+            },
+            "required": ["expr", "reason"]
+        }),
+    }
+}
+
+fn search_tool(name: &str, what: &str) -> ToolDef {
+    ToolDef {
+        name: name.into(),
+        description: format!("Search {what}. Returns the most relevant passages."),
+        input_schema: json!({
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"]
         }),
     }
 }
@@ -729,7 +779,20 @@ pub struct Resolver {
     rules: String,
     tone: String,
     ctx: CallContext,
+    dice: DicePolicy,
+    ruleset: Ruleset,
+    /// Passages from the world's rulebook, searched by relevance.
+    rule_chunks: Vec<String>,
+    /// Where embeddings for rules and precedents are cached.
+    cache: Option<Arc<dyn EmbeddingCache + Send + Sync>>,
 }
+
+/// Rules passages shown with every ruling, before any search.
+const RULES_SHOWN: usize = 4;
+/// Past rulings shown with every ruling.
+const PRECEDENTS_SHOWN: usize = 5;
+/// Model calls allowed for one ruling, counting searches and rolls.
+const MAX_STEPS: usize = 8;
 
 /// A compact dump of everything at a location, including hidden things, for the
 /// referee only.
@@ -781,7 +844,47 @@ impl Resolver {
                 role: "resolver".into(),
                 ..ctx
             },
+            dice: DicePolicy::default(),
+            ruleset: Ruleset::default(),
+            rule_chunks: Vec::new(),
+            cache: None,
         }
+    }
+
+    /// Set the mechanics: dice policy, ruleset and rulebook (from the world file).
+    pub fn with_mechanics(mut self, wf: &tn_world::WorldFile) -> Self {
+        self.dice = wf.world.dice;
+        self.ruleset = wf.world.ruleset;
+        self.rule_chunks = tn_world::rule_chunks(&wf.rulebook, 1200);
+        self
+    }
+
+    /// Cache embeddings for rules and precedent search here.
+    pub fn with_cache(mut self, cache: Arc<dyn EmbeddingCache + Send + Sync>) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    /// The `k` of `texts` most relevant to `query`.
+    async fn search(
+        &self,
+        query: &str,
+        texts: &[String],
+        k: usize,
+    ) -> Result<Vec<String>, SimError> {
+        let profile = self.gateway.profile_for_role("embedding");
+        let none = crate::memory::NoCache;
+        let cache: &dyn EmbeddingCache = match &self.cache {
+            Some(c) => c.as_ref(),
+            None => &none,
+        };
+        Ok(
+            crate::memory::rank(&self.gateway, profile, cache, query, texts, k)
+                .await?
+                .into_iter()
+                .map(|i| texts[i].clone())
+                .collect(),
+        )
     }
 
     /// Set how freely the referee may add objects (from the world file).
@@ -791,6 +894,7 @@ impl Resolver {
     }
 
     /// Resolve every intent submitted at one location in one beat.
+    #[allow(clippy::too_many_arguments)]
     pub async fn resolve(
         &self,
         state: &WorldState,
@@ -799,6 +903,7 @@ impl Resolver {
         intents: &[Submitted],
         recent: &[String],
         lore: &[String],
+        precedents: &[String],
     ) -> Result<Resolution, SimError> {
         let mut work = state.clone();
         let mut res = Resolution::default();
@@ -813,10 +918,36 @@ impl Resolver {
             }
         }
         if !pending.is_empty() {
-            self.rule(&mut work, loc, now, &pending, recent, lore, &mut res)
-                .await?;
+            self.rule(
+                &mut work, loc, now, &pending, recent, lore, precedents, &mut res,
+            )
+            .await?;
         }
         Ok(res)
+    }
+
+    /// The referee's instructions on dice, the ruleset, rules and precedents.
+    fn mechanics(&self, has_rules: bool, has_precedents: bool) -> String {
+        let mut out = format!("- Mechanics: {}\n", self.ruleset.summary());
+        out.push_str(match self.dice {
+            DicePolicy::Never => "- Don't use dice: rule every attempt narratively.\n",
+            DicePolicy::Discretion => {
+                "- Dice: when an attempt's outcome is genuinely uncertain and failure would be interesting, call roll before resolving it. Choose the difficulty before rolling and honour the result, good or bad. Don't roll for trivial, impossible or uncontested things.\n"
+            }
+            DicePolicy::Contested => {
+                "- Dice: call roll for every attempt that someone opposes or whose outcome is uncertain, before resolving it. Choose the difficulty before rolling and honour the result, good or bad.\n"
+            }
+        });
+        if has_rules {
+            out.push_str("- Rules: the passages shown are the most relevant to these attempts; search_rules finds more. Follow them over your own assumptions.\n");
+        }
+        if has_precedents {
+            out.push_str(
+                "- Precedents: stay consistent with past rulings; search_precedents finds more.\n",
+            );
+        }
+        out.push_str("- When you settle a general question a later ruling should agree with (how a power works, what something costs), add it to rulings.");
+        out
     }
 
     /// How an attempt reads in the log, or (for the referee) with guidance.
@@ -860,6 +991,7 @@ impl Resolver {
         pending: &[Submitted],
         recent: &[String],
         lore: &[String],
+        precedents: &[String],
         res: &mut Resolution,
     ) -> Result<(), SimError> {
         let mut actors = String::new();
@@ -920,9 +1052,11 @@ impl Resolver {
              - Hiding and invisibility: someone hidden or invisible is unseen by everyone not listed as seeing them. Write public_text as seen by those who can see the actor; give anyone else who would notice something (a door opening by itself, footsteps, a voice) their own observers text without naming the actor, and \"\" for those who notice nothing.              A successful attempt to hide: set_prop hidden=true and revealed_to=[] on the actor (list in revealed_to anyone watching who would still know where they are). Someone spots a hidden or invisible person (a search, a noise, flour on the floor): add the spotter's id to that person's revealed_to, or set hidden=null if everyone can now see them. Magic that turns someone invisible: set_prop invisible=true (null ends it); an item that does it while worn has makes_invisible=true, and one that lets its wearer see the invisible has sees_invisible=true.              A hidden actor's hiding ends when they act openly (attacking, handling things in view, making noise) unless you set stays_hidden.\n\
              - Write people's real names; each observer will read the names of people they don't know as what those people look like. If an outcome lets someone learn the actor's name, list them in introduced_to.\n\
              - The location listing is complete: nobody else is present unless listed, and a portable object exists only if it is listed or you create it now. Any object your outcome hands to someone, sets down or leaves in the scene must be listed or created. You may describe fixed scenery from the place's description.\n\
-             Call the resolve tool exactly once.",
+             {mechanics}\n\
+             Call the resolve tool exactly once, when you are ready.",
             self.rules.trim(),
             self.tone.trim(),
+            mechanics = self.mechanics(!self.rule_chunks.is_empty(), !precedents.is_empty()),
             improvise = match self.improvise {
                 Improvise::Strict =>
                     "Nothing new may be brought into the world: only what is listed exists. An attempt on something unlisted fails because it isn't there.",
@@ -932,6 +1066,18 @@ impl Resolver {
                     "Anything that would plausibly be here may be brought into existence when someone reaches for it or your outcome introduces it: add a create op, with a new id, kind \"item\", a name, the right container and a short description. Don't create people or places.",
             },
         );
+        let query = attempts.join("\n");
+        let shown_rules = self.search(&query, &self.rule_chunks, RULES_SHOWN).await?;
+        let shown_precedents = self.search(&query, precedents, PRECEDENTS_SHOWN).await?;
+        let mut extra = String::new();
+        if !shown_rules.is_empty() {
+            extra.push_str("\n\nRules that may apply:\n");
+            extra.push_str(&shown_rules.join("\n"));
+        }
+        if !shown_precedents.is_empty() {
+            extra.push_str("\n\nPast rulings (stay consistent with these):\n");
+            extra.push_str(&shown_precedents.join("\n"));
+        }
         let user = format!(
             "Time: {now}\n\nThe location, as it truly is (including things nobody has noticed):\n{}\n\
              Characters attempting actions:\n{actors}\nEstablished facts about this place:\n{}\n\nRecent events here:\n{}\n\nAttempts:\n{}",
@@ -947,60 +1093,146 @@ impl Resolver {
                 recent.join("\n")
             },
             attempts.join("\n")
-        );
+        ) + &extra;
+        // The tool list stays the same for the whole conversation.
         let mut req = CompletionRequest::new()
             .system_cached(system)
             .user(user)
             .tool(resolve_tool())
             .max_tokens(3000);
+        if self.dice != DicePolicy::Never {
+            req = req.tool(roll_tool());
+        }
+        if !self.rule_chunks.is_empty() {
+            req = req.tool(search_tool("search_rules", "the world's rules documents"));
+        }
+        if !precedents.is_empty() {
+            req = req.tool(search_tool("search_precedents", "past rulings"));
+        }
 
         const ATTEMPTS: usize = 3;
-        for attempt in 0..ATTEMPTS {
+        let mut bad = 0;
+        for step in 0..MAX_STEPS {
             let out = self.gateway.complete(&self.ctx, &req).await?;
             let call = Some(LlmCallId(out.id));
-            let problem = match parse_ruling(&out.response) {
-                Err(e) => e,
-                Ok(ruling) => match self.apply_ruling(work, pending, &ruling, call, res) {
-                    Ok(()) => {
-                        let loc_id = loc.clone();
-                        for f in ruling.facts.into_iter().filter(|f| !f.trim().is_empty()) {
-                            res.facts.push((
-                                LoreFact {
-                                    text: f,
-                                    subjects: vec![],
-                                    location: Some(loc_id.clone()),
-                                    region: None,
-                                    tags: vec![],
-                                },
-                                call,
-                            ));
-                        }
-                        return Ok(());
+            let uses: Vec<(String, String, Value)> = out
+                .response
+                .tool_uses()
+                .map(|(id, n, i)| (id.to_owned(), n.to_owned(), i.clone()))
+                .collect();
+            // Rolls and searches are answered; a resolve call is applied.
+            let mut results = Vec::new();
+            let mut resolve_id = None;
+            for (id, name, input) in &uses {
+                let input = unstring(input.clone());
+                let arg = |k: &str| {
+                    input
+                        .get(k)
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned()
+                };
+                let reply = match name.as_str() {
+                    "resolve" => {
+                        resolve_id = Some(id.clone());
+                        continue;
                     }
+                    "roll" if self.dice != DicePolicy::Never => {
+                        match crate::dice::roll(&arg("expr")) {
+                            Ok(r) => {
+                                let text = format!("{}: {}", arg("reason"), r.detail);
+                                res.rolls.push((r, arg("reason"), call));
+                                Ok(text)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    "search_rules" => {
+                        let hits = self.search(&arg("query"), &self.rule_chunks, 4).await?;
+                        Ok(if hits.is_empty() {
+                            "Nothing relevant.".into()
+                        } else {
+                            hits.join("\n\n")
+                        })
+                    }
+                    "search_precedents" => {
+                        let hits = self.search(&arg("query"), precedents, 5).await?;
+                        Ok(if hits.is_empty() {
+                            "No similar rulings.".into()
+                        } else {
+                            hits.join("\n")
+                        })
+                    }
+                    other => Err(format!("no tool {other}")),
+                };
+                results.push(match reply {
+                    Ok(text) => ContentBlock::tool_result(id.clone(), text),
+                    Err(e) => ContentBlock::ToolResult {
+                        tool_use_id: id.clone(),
+                        content: e,
+                        is_error: true,
+                    },
+                });
+            }
+            let has_text_ruling = uses.is_empty();
+            if resolve_id.is_some() || has_text_ruling {
+                let problem = match parse_ruling(&out.response) {
                     Err(e) => e,
-                },
-            };
-            tracing::warn!(attempt, %problem, "resolver output rejected");
-            if attempt + 1 < ATTEMPTS {
-                req.messages
-                    .push(Message::assistant(out.response.content.clone()));
-                let tool_id = out
-                    .response
-                    .tool_uses()
-                    .next()
-                    .map(|(id, _, _)| id.to_owned());
+                    Ok(ruling) => match self.apply_ruling(work, pending, &ruling, call, res) {
+                        Ok(()) => {
+                            let loc_id = loc.clone();
+                            for f in ruling.facts.into_iter().filter(|f| !f.trim().is_empty()) {
+                                res.facts.push((
+                                    LoreFact {
+                                        text: f,
+                                        subjects: vec![],
+                                        location: Some(loc_id.clone()),
+                                        region: None,
+                                        tags: vec![],
+                                    },
+                                    call,
+                                ));
+                            }
+                            for p in ruling.rulings {
+                                if !p.question.trim().is_empty() && !p.answer.trim().is_empty() {
+                                    res.rulings.push((
+                                        p.question.trim().to_owned(),
+                                        p.answer.trim().to_owned(),
+                                        p.sources,
+                                        call,
+                                    ));
+                                }
+                            }
+                            return Ok(());
+                        }
+                        Err(e) => e,
+                    },
+                };
+                tracing::warn!(step, %problem, "resolver output rejected");
+                bad += 1;
+                if bad >= ATTEMPTS {
+                    break;
+                }
                 let note = format!(
                     "That ruling could not be applied: {problem}. Call resolve again with a corrected ruling."
                 );
-                req.messages.push(match tool_id {
-                    Some(id) => Message::tool_results(vec![ContentBlock::ToolResult {
+                match resolve_id {
+                    Some(id) => results.push(ContentBlock::ToolResult {
                         tool_use_id: id,
                         content: note,
                         is_error: true,
-                    }]),
-                    None => Message::user(note),
-                });
+                    }),
+                    None => results.push(ContentBlock::text(note)),
+                }
             }
+            req.messages
+                .push(Message::assistant(out.response.content.clone()));
+            if step + 2 == MAX_STEPS {
+                results.push(ContentBlock::text(
+                    "That's enough research: call resolve now.",
+                ));
+            }
+            req.messages.push(Message::tool_results(results));
         }
         // The referee could not produce a usable ruling: nothing happens.
         for s in pending {
@@ -1557,6 +1789,7 @@ mod tests {
                 &[act("search quietly")],
                 &[],
                 &[],
+                &[],
             )
             .await
             .unwrap();
@@ -1579,6 +1812,7 @@ mod tests {
                 &[act("kick the well")],
                 &[],
                 &[],
+                &[],
             )
             .await
             .unwrap();
@@ -1591,5 +1825,125 @@ mod tests {
                 .iter()
                 .any(|p| p.observer.as_str() == "wren")
         );
+    }
+
+    #[tokio::test]
+    async fn referee_rolls_searches_rules_and_sets_precedents() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use tn_llm::mock::MockBackend;
+        use tn_llm::{Gateway, LlmBackend, LlmConfig, MemorySink};
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = requests.clone();
+        let mock = Arc::new(MockBackend::with_handler("mock", move |req| {
+            let tools: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
+            assert_eq!(
+                tools,
+                ["resolve", "roll", "search_rules", "search_precedents"],
+                "the same tools every step"
+            );
+            seen.lock()
+                .unwrap()
+                .push(format!("{:?}{:?}", req.system, req.messages));
+            if req.messages.len() == 1 {
+                let mut r = MockBackend::tool_call(
+                    "roll",
+                    json!({"expr": "2d6+1", "reason": "Mara pulls the latch with iron"}),
+                );
+                r.content.push(ContentBlock::ToolUse {
+                    id: "search1".into(),
+                    name: "search_rules".into(),
+                    input: json!({"query": "steel pushing"}),
+                });
+                return Ok(r);
+            }
+            Ok(MockBackend::tool_call(
+                "resolve",
+                json!({"outcomes": [{"actor": "mara", "result": "success", "actor_text": "The latch jerks toward you.",
+                    "public_text": "Mara Venn stares at the latch; it jerks.", "duration_seconds": 5}],
+                       "rulings": [{"question": "Can iron pull a latch through a door?", "answer": "Yes, if the latch is iron and within ten paces."}]}),
+            ))
+        }));
+        let cfg: LlmConfig = toml::from_str(
+            "[backends.mock]\ntype = \"openai_compatible\"\nbase_url = \"http://unused/v1\"\n\
+             [models.m]\nbackend = \"mock\"\nmodel = \"mock\"\nprice_per_mtok = { input = 0.0, output = 0.0 }\n\
+             [roles]\nresolver = \"m\"\n[budget]\ndaily_usd = 1.0\nmonthly_usd = 1.0\n",
+        )
+        .unwrap();
+        let mut backends: HashMap<String, Arc<dyn LlmBackend>> = HashMap::new();
+        backends.insert("mock".into(), mock);
+        let gw = Arc::new(
+            Gateway::with_backends(&cfg, backends, Arc::new(MemorySink::default()))
+                .await
+                .unwrap(),
+        );
+        let wf = tn_world::WorldFile::parse(&format!(
+            "{}\n{}",
+            include_str!("../../../worlds/amulet.toml").replace(
+                "[world]\n",
+                "[world]\nruleset = \"pbta\"\ndice = \"contested\"\n"
+            ),
+            r#"
+[[rulebook]]
+id = "metals"
+title = "Metal magic"
+text = """
+## Iron
+Burning iron lets you pull on nearby metal latches and locks.
+
+## Steel
+Burning steel lets you push metal away from you.
+
+## Tin
+Burning tin sharpens the senses.
+"""
+"#
+        ))
+        .unwrap();
+        let r = Resolver::new(gw, String::new(), String::new(), CallContext::default())
+            .with_mechanics(&wf);
+        let s = world();
+        let res = r
+            .resolve(
+                &s,
+                &"square".into(),
+                WorldTime(0),
+                &[Submitted {
+                    actor: "mara".into(),
+                    intent: Intent::Act {
+                        description: "burn iron and pull the latch".into(),
+                    },
+                }],
+                &[],
+                &[],
+                &["Q: Can tin see through walls? A: No.".into()],
+            )
+            .await
+            .unwrap();
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        // The relevant passage is shown up front; the rest is found by search.
+        assert!(
+            reqs[0].contains("[Metal magic > Iron] Burning iron"),
+            "{}",
+            reqs[0]
+        );
+        assert!(reqs[0].contains("Powered by the Apocalypse"));
+        assert!(reqs[0].contains("call roll for every attempt"));
+        assert!(
+            reqs[1].contains("Mara pulls the latch with iron: 2d6 ["),
+            "{}",
+            reqs[1]
+        );
+        assert!(
+            reqs[1].contains("[Metal magic > Steel] Burning steel"),
+            "{}",
+            reqs[1]
+        );
+        assert_eq!(res.rolls.len(), 1);
+        assert!((3..=13).contains(&res.rolls[0].0.total));
+        assert_eq!(res.rulings.len(), 1);
+        assert!(res.rulings[0].0.contains("latch"));
+        assert_eq!(res.effects.len(), 1);
     }
 }
