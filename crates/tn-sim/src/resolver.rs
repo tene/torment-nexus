@@ -62,7 +62,7 @@ pub struct Resolution {
     /// Why the ruling was escalated to the review model, if it was.
     pub reviewed: Option<(String, Option<LlmCallId>)>,
     /// Things set to happen later: (place, after how long, what happens).
-    pub later: Vec<(EntityId, WorldDuration, String, Option<LlmCallId>)>,
+    pub later: Vec<LaterChange>,
     /// Places, items or people to redescribe: (which, how many recent events
     /// to read, what changed).
     pub redescribe: Vec<(EntityId, usize, String, Option<LlmCallId>)>,
@@ -667,6 +667,16 @@ struct Redescribe {
     events: Option<usize>,
 }
 
+/// Something set to happen: where, after how long, what people there
+/// perceive, the changes it makes, and the call that ruled it.
+pub type LaterChange = (
+    EntityId,
+    WorldDuration,
+    String,
+    Vec<StateOp>,
+    Option<LlmCallId>,
+);
+
 /// Something the world will do later because of this ruling.
 #[derive(Debug, Deserialize)]
 struct Later {
@@ -675,6 +685,8 @@ struct Later {
     #[serde(default)]
     location: Option<String>,
     text: String,
+    #[serde(default)]
+    state_changes: Vec<Value>,
 }
 
 /// A ruling worth keeping, so later ones agree with it.
@@ -749,7 +761,8 @@ fn resolve_tool() -> ToolDef {
                 "later": {"type": "array", "description": "Things the world itself will do later because of these outcomes (a guard due back, a fuse burning down, a pot boiling over). Each is told, when it comes, to whoever is at the place then. Optional.", "items": {"type": "object", "properties": {
                     "after_seconds": {"type": "integer", "description": "How long from now."},
                     "location": {"type": "string", "description": "The place's id; default where these attempts happen."},
-                    "text": {"type": "string", "description": "What happens, as people there would perceive it, third person."}
+                    "text": {"type": "string", "description": "What happens, as people there would perceive it, third person."},
+                    "state_changes": {"type": "array", "items": {"type": "object"}, "description": "Changes to the world that happen then, in the same form as an outcome's state_changes (a door locking itself: set_prop locked=true). Optional."}
                 }, "required": ["after_seconds", "text"]}},
                 "redescribe": {"type": "array", "description": "Places, things or people whose description no longer fits after these outcomes, to be rewritten by the worldbuilder from the old description and recent events: a place burned or flooded, a sword bent and blackened, someone scarred, soaked or transformed. For a small detail, set_prop description yourself instead. Optional.", "items": {"type": "object", "properties": {
                     "entity": {"type": "string", "description": "The id of the place, item or character; default the place where these attempts happen."},
@@ -1298,6 +1311,14 @@ fn truth_at(state: &WorldState, loc: &EntityId) -> String {
             out.push_str(&format!("- {c}\n"));
         }
     }
+    let people: Vec<&tn_core::Entity> = crate::describe::characters_at(state, loc);
+    let feel = crate::relations::among(state, &people);
+    if !feel.is_empty() {
+        out.push_str("How the people here feel about each other (their own view; weigh it when one tries to persuade, bargain with, deceive or rely on another):\n");
+        for f in feel {
+            out.push_str(&format!("- {f}\n"));
+        }
+    }
     let watchers = perceive::watchers(state, loc);
     if !watchers.is_empty() {
         out.push_str("Watching or listening in from elsewhere (they perceive this place's public_text as far as their way allows; give them observers text keyed by id to say otherwise):\n");
@@ -1675,7 +1696,7 @@ impl Resolver {
              - Attempts listed together happen at the same moment; rule them together.\n\
              - {improvise}\n\
              - Change the world only through state_changes, using ids that exist. Opening a container: set_prop closed=false. Unlocking: set_prop locked=false. Revealing something hidden: set_prop hidden=null. Someone finds a hidden way out that others haven't: add their id to its revealed_to list instead. Someone watching or listening at a way out (peeking through a curtain, an ear to a door, an eye to a keyhole): set_prop watching=<the exit's id> on them, and from then on they perceive the far side as far as the way allows; null ends it (moving away ends it by itself). What a way lets through is its through prop: \"open\" (sight and sound), \"sound\", \"muffled\" or \"none\"; change it when a door opens, a curtain is drawn back, a hole is knocked through. Picking something up: move_to the character. Someone dies: set_prop dead=true on them (only for death, not for being hurt or knocked out).\n\
-             - Something the world itself will do later because of this (a guard due back, a fuse burning down): put it in later, and it will happen then. Characters' own choices never go there. inspect looks up anything or anyone elsewhere.\n\
+             - Something the world itself will do later because of this (a guard due back, a fuse burning down): put it in later, and it will happen then, with any state_changes it makes (a door locking itself). Characters' own choices never go there. inspect looks up anything or anyone elsewhere.\n\
              - The world can be changed by anyone with the power to change it. Something damaged, built, carved or left behind that should stay part of the scene: create it as an item with props fixed=true (rubble, a scorch mark, a carved sigil), or set_prop or destroy what's there. A wall smashed through, a tunnel dug, a portal opened: open_way, to the place it leads into if it exists, or with a hint for somewhere new. A door torn off or a passage caved in: set_prop on the exit or destroy it. Changes to things and people last too: set_prop or rename them, and when a change alters how a place, a thing or a person looks as a whole (a fire, a flood, a ceiling fallen in, a blade reforged, a face scarred, someone turned to stone), ask for it to be redescribed with redescribe, saying what changed and how many recent events to read. Only rule a change the actor really could make.\n\
              - Do not invent major new places or people except as above. Stay consistent with the established facts and recent events; do not contradict them.\n\
              - actor_text is addressed to the actor in the second person (\"You...\"). public_text is plain third person about the actor. observers text is addressed to that observer in the second person.\n\
@@ -1883,10 +1904,30 @@ impl Resolver {
                                         work.get(p).is_some_and(|e| e.kind == EntityKind::Location)
                                     })
                                     .unwrap_or_else(|| loc.clone());
+                                // Changes then, checked for form now and
+                                // against the world when they happen.
+                                let changes: Vec<StateOp> = sanitize_creates(
+                                    &l.state_changes,
+                                    work,
+                                    self.improvise,
+                                    Some(&place),
+                                )
+                                .unwrap_or_else(|e| {
+                                    tracing::warn!(error = %e, "later changes refused");
+                                    Vec::new()
+                                })
+                                .into_iter()
+                                .filter_map(|v| {
+                                    serde_json::from_value(names_to_ids(v, work))
+                                        .map_err(|e| tracing::warn!(error = %e, "later change unreadable"))
+                                        .ok()
+                                })
+                                .collect();
                                 res.later.push((
                                     place,
                                     WorldDuration::secs(l.after_seconds.clamp(1, 7 * 24 * 3600)),
                                     l.text.trim().to_owned(),
+                                    changes,
                                     call,
                                 ));
                             }

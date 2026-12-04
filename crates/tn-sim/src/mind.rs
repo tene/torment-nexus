@@ -255,6 +255,12 @@ pub fn mind_tools(private: bool) -> Vec<ToolDef> {
             &["query"],
         ));
     }
+    out.push(tool(
+        "regard",
+        "Record how you now feel about someone, when what they did or said gives you reason: from -3 (hatred) through 0 (neutral) to +3 (devoted). It stays with you and shapes how you treat them. Does not take a turn.",
+        json!({"who": s("Their id, handle or name."), "score": {"type": "integer", "minimum": -3, "maximum": 3}, "why": s("A few words on why.")}),
+        &["who", "score", "why"],
+    ));
     out.push(tool("say", "Speak aloud. Everyone present hears normal speech; a whisper reaches only the person you whisper to (others see you whisper); a shout carries to nearby places. Also use this for questions to people here.", json!({"text": s("Only the words spoken: no quotation marks, no stage directions or descriptions of how you say it."), "to": s("Who you address, by id or name. Optional."), "volume": {"type": "string", "enum": ["whisper", "normal", "shout"]}}), &["text"]));
     out.push(tool(
         "look",
@@ -536,7 +542,7 @@ impl LlmMind {
              Who you are:\n{desc}\n{sheet}\n\nWhat you want:\n{goals}\n\n\
              The world:\n{rules}\n\nTone:\n{tone}\n\n\
              Each turn, do exactly one thing in the world with one tool call (say, look, move, take, drop, give, use, act, message or wait). \
-             {private}Refer to people, things and ways out by the ids in square brackets. People you don't know by name appear as how they look, with a handle in brackets; you learn names by hearing them. \
+             {private}When someone gives you reason to like, trust, fear or resent them, record it with regard; it doesn't take a turn. Refer to people, things and ways out by the ids in square brackets. People you don't know by name appear as how they look, with a handle in brackets; you learn names by hearing them. \
              Actions take time; others act meanwhile. Things you attempt may fail. \
              Lines in [brackets] marked as from outside the story are not your character's own thoughts; you may ignore them.\n\
              When you think, think as {name}: first person, brief, about what {name} wants and will do next. You are not the author: \
@@ -949,6 +955,28 @@ impl Mind for LlmMind {
                         }
                         None => Err("plan needs \"plan\"".to_owned()),
                     },
+                    "regard" => {
+                        let who = arg(&input, "who").unwrap_or("").trim().to_owned();
+                        let score = input.get("score").and_then(|v| {
+                            v.as_i64()
+                                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                        });
+                        match (who.is_empty(), score) {
+                            (false, Some(score)) => {
+                                records.push((
+                                    EventKind::Note {
+                                        title: crate::relations::REGARD.to_owned(),
+                                        body: json!({"who": who, "score": score.clamp(-3, 3), "why": arg(&input, "why").unwrap_or("")}).to_string(),
+                                    },
+                                    call,
+                                ));
+                                Ok("Noted. Now choose this turn's action.".to_owned())
+                            }
+                            _ => {
+                                Err("regard needs \"who\" and a \"score\" from -3 to 3".to_owned())
+                            }
+                        }
+                    }
                     "note_write" if self.config.private_tools => {
                         let title = arg(&input, "title").unwrap_or("untitled").to_owned();
                         let body = arg(&input, "body").unwrap_or("").to_owned();

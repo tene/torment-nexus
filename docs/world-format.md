@@ -262,6 +262,13 @@ Character props:
 The character's own mind is told how their body feels, and others see
 whether someone is asleep, wounded or dying.
 
+- `feelings`: how they feel about others, by character id:
+  `{ tobin = { score = -1, why = "waters the ale" } }`, from -3 (hatred)
+  through 0 (neutral) to +3 (devoted). Usually left out: each character's own
+  mind records feelings as the story gives them reason (the `regard` tool),
+  sees them every turn, and the referee sees how the people in a scene feel
+  about each other when ruling on persuasion, deals and lies.
+
 All of these can change during a story: characters can try to hide, the
 referee rules on searches, spells and noises, and watchers can reveal someone
 when a condition is met.
@@ -333,6 +340,46 @@ applies.
 Characters are told what they earn as a voice from outside the story ("You
 earned 50 XP for: Spared a beaten enemy."), and see their quests and XP on
 every turn.
+
+## `[[schedule]]`
+
+A change the world makes by itself: a ship docking at a set time, a shop
+opening every dawn, a guard's shift changing, a bridge collapsing once the
+flood reaches it.
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Required. |
+| `description` | What happens, for the log. |
+| `at` | Once, at this world time: `"day 2, 14:00"`, or `"14:00"` for day 1. A time before the world starts never fires. |
+| `daily` | Every day at this time: `"06:00"`. |
+| `when` | Conditions as for a watcher, which must all hold. Alone, the schedule fires once, when they first do; with `at` or `daily`, it fires only if they hold at that time. |
+| `set` | Properties to set: `[{ entity = "bakery", key = "open", value = true }]`. Without `value` the property is removed. |
+| `link` | Exits to point somewhere else: `[{ exit = "outer_door", to = "station" }]`, or `hint` instead of `to` for somewhere not yet made ("a smugglers' dock"). |
+| `move` | People or things to move: `[{ entity = "cart", to = "market" }]`. |
+| `announce` | What people at a place perceive: `[{ at = "airlock", text = "The docking clamps engage with a clang." }]`. |
+| `tell` | A nudge in a character's own head, which wakes them: `[{ who = "baker", text = "Dawn: time to open the shop." }]`. |
+
+Use `at` or `daily`, not both, and at least one of `at`, `daily` and `when`.
+For example, an airlock that opens onto vacuum until the ship docks:
+
+```toml
+[[exit]]
+id = "outer_door"
+from = "airlock"
+to = "space"
+name = "the outer airlock door"
+
+[[schedule]]
+id = "docking"
+description = "The ship docks with Halden Station."
+at = "day 1, 20:00"
+link = [{ exit = "outer_door", to = "station" }]
+announce = [{ at = "airlock", text = "The docking clamps engage with a clang." }]
+```
+
+Separately, the referee can rule that something will happen later ("in ten
+minutes the door slams shut"), with changes to the world that happen then.
 
 ## `[[quest]]`
 
