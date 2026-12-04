@@ -73,6 +73,13 @@ achievement = true
 notify = ["bram"]
 message = "Word reaches you that Ivy spared the bandit."
 
+# No who: whoever holds the token earns it.
+[[watcher]]
+id = "token_holder"
+description = "Holds the warden's token"
+when = [{ entity = "token", within = "ivy" }]
+xp = 5
+
 [[quest]]
 id = "road_warden"
 title = "Road Warden"
@@ -177,7 +184,7 @@ async fn deeds_earn_rewards_and_finish_quests() {
 
     let (_, state) = store.head_state(branch.id).await.unwrap();
     let ivy = state.get(&"ivy".into()).unwrap();
-    assert_eq!(ivy.props["xp"], json!(150));
+    assert_eq!(ivy.props["xp"], json!(155), "the token's holder earned too");
     assert_eq!(ivy.props["achievements"], json!(["Spared a beaten enemy"]));
     assert_eq!(ivy.props["quests"]["road_warden"]["complete"], json!(true));
     assert!(

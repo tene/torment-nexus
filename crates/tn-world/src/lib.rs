@@ -567,6 +567,11 @@ pub struct ExitDef {
     pub back: Option<String>,
     #[serde(default)]
     pub back_direction: Option<String>,
+    /// What sight and sound pass through to someone watching or listening at
+    /// it: "open", "sound", "muffled" or "none". Unset: open for a short,
+    /// open way; muffled when closed; none for a long way.
+    #[serde(default)]
+    pub through: Option<String>,
     /// For example `locked = true` and `key = "iron_key"`.
     #[serde(default)]
     pub props: toml::Table,
@@ -984,6 +989,14 @@ impl WorldFile {
         }
         for e in &self.exits {
             add(&e.id)?;
+            if let Some(t) = &e.through
+                && !["open", "sound", "muffled", "none"].contains(&t.trim().to_lowercase().as_str())
+            {
+                return Err(WorldError::Invalid(format!(
+                    "exit {}: through is \"open\", \"sound\", \"muffled\" or \"none\", not {t:?}",
+                    e.id
+                )));
+            }
             match (&e.to, &e.hint) {
                 (Some(_), _) => {}
                 (None, Some(h)) if !h.trim().is_empty() => {
@@ -1119,15 +1132,19 @@ impl WorldFile {
                 return bad("a judged watcher's effect is reward or end_scenario".into());
             }
             if w.effect() == "reward" {
-                // The earner: who, or a character the conditions are about.
+                // The earner: who, or a character the conditions are about,
+                // or one something must be within.
                 let earner = w.who.clone().or_else(|| {
                     w.when
                         .iter()
-                        .map(|c| c.entity.clone())
+                        .flat_map(|c| std::iter::once(c.entity.clone()).chain(c.within.clone()))
                         .find(|e| character(e))
                 });
                 if earner.is_none() {
-                    return bad("a reward needs who, or a condition about a character".into());
+                    return bad(
+                        "a reward needs who, or a condition about a character or something within one"
+                            .into(),
+                    );
                 }
                 if w.who.as_deref() == Some("any") && w.judge.is_none() {
                     return bad("who = \"any\" needs a judge question".into());
@@ -1421,6 +1438,9 @@ impl WorldFile {
                 |id: String, from: &str, to: ExitTarget, name: &str, dir: &Option<String>| {
                     let mut props = to_json(&e.props);
                     props.insert("travel_secs".into(), json!(e.travel_secs));
+                    if let Some(t) = &e.through {
+                        props.insert("through".into(), json!(t));
+                    }
                     if let Some(d) = dir {
                         props.insert("direction".into(), json!(d));
                     }

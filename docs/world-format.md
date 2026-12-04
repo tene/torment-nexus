@@ -131,6 +131,7 @@ A one-way connection from one location to another, usually with its reverse.
 | `description` | Optional. |
 | `travel_secs` | Seconds to walk through. Default 10. A street door is 10, a village path 60-300, a road between villages thousands. |
 | `back`, `back_direction` | Also create the reverse exit from `to` back to `from`, with this name and direction. Almost every exit should have one. |
+| `through` | What someone watching or listening at the exit perceives of the far side: `"open"` (sight and sound: an archway, a curtain to peek around, a window), `"sound"` (a screen, a thin partition), `"muffled"` (a closed door, a wall) or `"none"`. Leave it out for the usual: open for a short open way, muffled when `closed = true`, nothing for anything over 30 seconds' travel. Applies both ways. |
 | `props` | `locked = true` blocks passage until someone unlocks it; `key = "<item id>"` names the key that opens it; `hidden = true` keeps it out of sight (not listed, and nobody can take it) until found: the referee reveals it to whoever finds it, and anyone who sees someone use it learns of it. The reverse exit made by `back` is hidden too. |
 
 ### Unexplored exits

@@ -717,6 +717,125 @@ impl Worldbuilder {
         }
         Ok(Err(format!("no usable description: {problem}")))
     }
+
+    /// Rewrite the description of a place, thing or person after the referee
+    /// ruled that it changed: from its old description, what changed and the
+    /// recent events that changed it. For someone with a short `looks`, a new
+    /// one too.
+    pub async fn revise(
+        &self,
+        state: &WorldState,
+        id: &EntityId,
+        change: &str,
+        recent: &[String],
+    ) -> Result<Result<Revised, String>, LlmError> {
+        let Some(e) = state.get(id) else {
+            return Ok(Err(format!("nothing called {id}")));
+        };
+        let role = ROLES
+            .iter()
+            .find(|r| self.gateway.profile_for_role(r).is_some())
+            .ok_or_else(|| LlmError::UnknownRole("worldbuild".into()))?;
+        let ctx = CallContext {
+            role: (*role).into(),
+            ..self.ctx.clone()
+        };
+        let what = match e.kind {
+            EntityKind::Location => "place",
+            EntityKind::Character => "person",
+            _ => "thing",
+        };
+        let mut bundle = format!(
+            "The {what}: {} [{}]\nIts description until now:\n{}\n",
+            e.name,
+            e.id,
+            description(e)
+        );
+        if e.kind == EntityKind::Character
+            && let Some(l) = e.prop_str("looks")
+        {
+            bundle.push_str(&format!("How they look at a glance until now: {l}\n"));
+        }
+        if e.kind == EntityKind::Location {
+            let here: Vec<String> = state
+                .contents(id)
+                .filter(|c| c.kind != EntityKind::Character)
+                .map(|c| c.name.clone())
+                .collect();
+            if !here.is_empty() {
+                bundle.push_str(&format!(
+                    "Things listed separately there (don't describe them): {}\n",
+                    here.join(", ")
+                ));
+            }
+        }
+        if !recent.is_empty() {
+            bundle.push_str(&format!(
+                "\nWhat happened recently, oldest first:\n{}\n",
+                recent.join("\n")
+            ));
+        }
+        bundle.push_str(&format!("\nWhat the referee ruled changed: {change}\n"));
+        let looks = if e.kind == EntityKind::Character {
+            json!({"type": "string", "description": "How they look at a glance now, a short phrase with an article such as \"a soot-streaked woman with a bandaged arm\". Never their name."})
+        } else {
+            json!({"type": "string", "description": "Leave out."})
+        };
+        let mut req = CompletionRequest::new()
+            .system_cached(format!(
+                "You keep the descriptions of a shared story world true to what has happened in it.\n\n\
+                 World rules:\n{}\n\nTone:\n{}\n\n\
+                 Rewrite a description so it shows the world as it is now: keep everything that still holds, \
+                 change what the events changed, and keep the length and style of the old one. Describe the \
+                 lasting state, not the events themselves: \"a scorched hole gapes in the east wall\", not \
+                 \"someone blasted a hole\". Never name who did it unless it would be plain to anyone looking.",
+                self.rules.trim(),
+                self.tone.trim()
+            ))
+            .user(format!("{bundle}\nCall redescribe once."))
+            .tool(ToolDef {
+                name: "redescribe".into(),
+                description: "The new description.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "description": {"type": "string", "description": "What anyone there now sees."},
+                        "looks": looks
+                    },
+                    "required": ["description"]
+                }),
+            })
+            .max_tokens(1500);
+        let mut problem = String::new();
+        for _ in 0..3 {
+            let out = self.gateway.complete(&ctx, &req).await?;
+            match parse::<Revised>(&out.response, "redescribe") {
+                Ok(mut r) if !r.description.trim().is_empty() => {
+                    r.description = r.description.trim().to_owned();
+                    r.looks = r
+                        .looks
+                        .map(|l| l.trim().to_owned())
+                        .filter(|l| !l.is_empty() && e.kind == EntityKind::Character);
+                    r.call = Some(LlmCallId(out.id));
+                    return Ok(Ok(r));
+                }
+                Ok(_) => problem = "the description is empty".into(),
+                Err(e) => problem = e,
+            }
+            retry(&mut req, &out.response, &problem, "redescribe");
+        }
+        Ok(Err(format!("no usable description: {problem}")))
+    }
+}
+
+/// A rewritten description.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Revised {
+    pub description: String,
+    #[serde(default)]
+    pub looks: Option<String>,
+    #[serde(skip)]
+    pub call: Option<LlmCallId>,
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(

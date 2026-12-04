@@ -563,11 +563,16 @@ impl Engine {
             .filter(|w| watcher_holds(w, &state))
             .filter_map(|w| {
                 let who = w.who.clone().or_else(|| {
-                    w.when.iter().map(|c| c.entity.clone()).find(|e| {
-                        state
-                            .get(&e.as_str().into())
-                            .is_some_and(|x| x.kind == EntityKind::Character)
-                    })
+                    // A character the conditions are about, or one holding
+                    // what they are about.
+                    w.when
+                        .iter()
+                        .flat_map(|c| std::iter::once(c.entity.clone()).chain(c.within.clone()))
+                        .find(|e| {
+                            state
+                                .get(&e.as_str().into())
+                                .is_some_and(|x| x.kind == EntityKind::Character)
+                        })
                 })?;
                 let who = EntityId::from(who.as_str());
                 (!crate::watchers::has_earned(&state, &who, &w.id)).then(|| (who, w.id.clone()))
@@ -2684,8 +2689,13 @@ impl Engine {
                 _ => None,
             })
             .collect();
-        self.announce(&after, &ways, Source::Worldbuilder { call })
-            .await?;
+        self.announce(
+            &after,
+            &ways,
+            Source::Worldbuilder { call },
+            &Default::default(),
+        )
+        .await?;
         tracing::info!(place = %built.location, "built a new place");
         self.grown += 1;
         let every = self
@@ -2830,7 +2840,8 @@ impl Engine {
             .iter()
             .map(|w| (w.exit.clone(), w.notice.clone()))
             .collect();
-        self.announce(&after, &ways, source).await?;
+        self.announce(&after, &ways, source, &Default::default())
+            .await?;
         tracing::info!(ways = ways.len(), "the cartographer linked places");
         Ok(ways.len())
     }
@@ -2841,6 +2852,7 @@ impl Engine {
         state: &WorldState,
         ways: &[(EntityId, Option<String>)],
         source: Source,
+        except: &std::collections::BTreeSet<EntityId>,
     ) -> Result<(), SimError> {
         for (exit, notice) in ways {
             let Some(e) = state.get(exit) else {
@@ -2858,7 +2870,7 @@ impl Engine {
                 .contents(&place)
                 .filter(|c| c.kind == EntityKind::Character)
                 // A hidden way goes unnoticed until it is found.
-                .filter(|c| crate::describe::exit_seen(e, &c.id))
+                .filter(|c| crate::describe::exit_seen(e, &c.id) && !except.contains(&c.id))
                 .map(|c| PerceptionDraft::full(c.id.clone(), tn_core::Sense::Sight, text.clone()))
                 .collect();
             if perceptions.is_empty() {
@@ -3085,7 +3097,26 @@ impl Engine {
             )
             .await?;
         }
+        // New ways the referee opened elsewhere (the far side of a smashed
+        // wall), to tell whoever is there and didn't already perceive it.
+        let mut far_ways: Vec<(EntityId, Option<String>, Option<tn_core::LlmCallId>)> = Vec::new();
+        let mut told: std::collections::BTreeSet<EntityId> = Default::default();
         for effect in res.effects {
+            for op in &effect.ops {
+                if let tn_core::StateOp::Link { exit, from, .. } = op
+                    && from != loc
+                    && effect.ops.iter().any(|o| {
+                        matches!(o, tn_core::StateOp::Create { id, kind: EntityKind::Exit, .. } if id == exit)
+                    })
+                {
+                    far_ways.push((
+                        exit.clone(),
+                        Some("A new way has opened here".into()),
+                        effect.call,
+                    ));
+                }
+            }
+            told.extend(effect.perceptions.iter().map(|p| p.observer.clone()));
             let caused = cause.get(&effect.actor).copied();
             let mut effect = effect;
             if !effect.ops.is_empty() {
@@ -3145,6 +3176,13 @@ impl Engine {
             }
             self.wake(&effect.perceptions, &acting, &state);
             self.write(d, effect.perceptions).await?;
+        }
+        if !far_ways.is_empty() {
+            let (_, after) = self.store.head_state(self.branch).await?;
+            for (exit, notice, call) in far_ways {
+                self.announce(&after, &[(exit, notice)], Source::Resolver { call }, &told)
+                    .await?;
+            }
         }
         if let Some((why, call)) = res.reviewed {
             self.write(
@@ -3212,6 +3250,71 @@ impl Engine {
             )
             .await?;
         }
+        for (who, n, change, _call) in res.redescribe {
+            self.redescribe(&who, n, &change).await?;
+        }
+        Ok(())
+    }
+
+    /// Have the worldbuilder rewrite the description of a place, thing or
+    /// person the referee ruled has changed, from its old description and the
+    /// last `n` events where it is. The old text stays in the history.
+    async fn redescribe(&mut self, who: &EntityId, n: usize, change: &str) -> Result<(), SimError> {
+        let Some(growth) = &self.growth else {
+            tracing::warn!(entity = %who, "no worldbuilder to redescribe with");
+            return Ok(());
+        };
+        let builder = growth.builder.clone();
+        let (head, state) = self.store.head_state(self.branch).await?;
+        let Some(place) = state.location_of(who).cloned() else {
+            return Ok(());
+        };
+        let recent: Vec<String> = self
+            .store
+            .events(
+                self.branch,
+                &EventQuery {
+                    after_seq: Some(head.saturating_sub(40 + 4 * n as u64)),
+                    location: Some(place.clone()),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .iter()
+            .filter_map(|e| recent_line(&e.kind, &state))
+            .rev()
+            .take(n)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let revised = match builder.revise(&state, who, change, &recent).await? {
+            Ok(r) => r,
+            Err(problem) => {
+                tracing::warn!(entity = %who, %problem, "could not redescribe");
+                return Ok(());
+            }
+        };
+        let mut ops = vec![tn_core::StateOp::SetProp {
+            entity: who.clone(),
+            key: "description".into(),
+            value: serde_json::json!(revised.description),
+        }];
+        if let Some(l) = revised.looks {
+            ops.push(tn_core::StateOp::SetProp {
+                entity: who.clone(),
+                key: "looks".into(),
+                value: serde_json::json!(l),
+            });
+        }
+        self.write(
+            EventDraft::new(self.now, EventKind::StateChange(ops), Visibility::System)
+                .at(place)
+                .source(Source::Worldbuilder { call: revised.call }),
+            vec![],
+        )
+        .await?;
+        tracing::info!(entity = %who, "redescribed");
         Ok(())
     }
 
