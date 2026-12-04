@@ -678,6 +678,100 @@ struct Ruling {
     redescribe: Vec<Redescribe>,
     #[serde(default)]
     summon: Vec<Summon>,
+    /// Changes put beside the outcomes instead of in one, by mistake.
+    #[serde(default)]
+    state_changes: Vec<Value>,
+}
+
+/// Put changes the referee listed beside the outcomes into the outcome they
+/// belong to, when there is only one.
+fn fold_stray_changes(ruling: &mut Ruling) -> Result<(), String> {
+    if ruling.state_changes.is_empty() {
+        return Ok(());
+    }
+    match ruling.outcomes.as_mut_slice() {
+        [only] => {
+            only.state_changes.append(&mut ruling.state_changes);
+            Ok(())
+        }
+        _ => Err(
+            "state_changes go inside the outcome they belong to, not beside the outcomes".into(),
+        ),
+    }
+}
+
+/// Words saying something is gone.
+const GONE: &[&str] = &[
+    "dissolves",
+    "dissolved",
+    "vanishes",
+    "vanished",
+    "disappears",
+    "disappeared",
+    "is gone",
+    "are gone",
+    "was gone",
+    "destroyed",
+    "deleted",
+    "derezzes",
+    "derezzed",
+    "evaporates",
+    "ceases to exist",
+    "winks out",
+    "blinks out",
+    "crumbles to dust",
+    "burns away",
+    "fades away",
+    "fades out",
+];
+
+/// A thing here the outcome's text says is gone, though no change removes,
+/// moves or touches it: the narration claims what the ruling doesn't do.
+fn claimed_gone(
+    state: &WorldState,
+    actor: &EntityId,
+    texts: &[&str],
+    ops: &[StateOp],
+) -> Option<String> {
+    let loc = state.location_of(actor)?;
+    let touched = |id: &EntityId| {
+        ops.iter().any(|op| {
+            serde_json::to_value(op)
+                .map(|v| v.to_string().contains(&format!("\"{}\"", id.as_str())))
+                .unwrap_or(false)
+        })
+    };
+    let mut stack = vec![loc.clone()];
+    let mut things = Vec::new();
+    while let Some(c) = stack.pop() {
+        for e in state.contents(&c) {
+            if e.kind == EntityKind::Item {
+                things.push(e);
+            }
+            if e.kind != EntityKind::Exit {
+                stack.push(e.id.clone());
+            }
+        }
+    }
+    for text in texts {
+        for sentence in text.split(['.', '!', ';']) {
+            let s = sentence.to_lowercase();
+            if !GONE.iter().any(|g| s.contains(g)) {
+                continue;
+            }
+            for e in &things {
+                let name = e.name.to_lowercase();
+                let head = name.split_whitespace().last().unwrap_or("");
+                if head.len() > 2 && s.contains(head) && !touched(&e.id) {
+                    return Some(format!(
+                        "the text says {} [{}] is gone, but no state change removes it. If it is gone, add a destroy (or move_to elsewhere); if it isn't, don't say it is.",
+                        e.name, e.id
+                    ));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Someone an outcome calls into being.
@@ -1868,7 +1962,7 @@ impl Resolver {
              - Attempts listed together happen at the same moment; rule them together.\n\
              - {improvise}\n\
              - {summon}\n\
-             - Change the world only through state_changes, using ids that exist. Opening a container: set_prop closed=false. Unlocking: set_prop locked=false. Revealing something hidden: set_prop hidden=null. Someone finds a hidden way out that others haven't: add their id to its revealed_to list instead. Someone watching or listening at a way out (peeking through a curtain, an ear to a door, an eye to a keyhole): set_prop watching=<the exit's id> on them, and from then on they perceive the far side as far as the way allows; null ends it (moving away ends it by itself). What a way lets through is its through prop: \"open\" (sight and sound), \"sound\", \"muffled\" or \"none\"; change it when a door opens, a curtain is drawn back, a hole is knocked through. Picking something up: move_to the character. Someone dies: set_prop dead=true on them (only for death, not for being hurt or knocked out). Something that from now on hears and may act on spoken words (a voice lock set, a spirit bound to a place, a computer found to answer): set_prop listens on it, to true or a few words on what it does.\n\
+             - Change the world only through state_changes, inside the outcome they belong to, using ids that exist. Narration alone changes nothing: whatever your text says is created, destroyed, moved, renamed or changed needs its state change, or it didn't happen. Opening a container: set_prop closed=false. Unlocking: set_prop locked=false. Revealing something hidden: set_prop hidden=null. Someone finds a hidden way out that others haven't: add their id to its revealed_to list instead. Someone watching or listening at a way out (peeking through a curtain, an ear to a door, an eye to a keyhole): set_prop watching=<the exit's id> on them, and from then on they perceive the far side as far as the way allows; null ends it (moving away ends it by itself). What a way lets through is its through prop: \"open\" (sight and sound), \"sound\", \"muffled\" or \"none\"; change it when a door opens, a curtain is drawn back, a hole is knocked through. Picking something up: move_to the character. Someone dies: set_prop dead=true on them (only for death, not for being hurt or knocked out). Something that from now on hears and may act on spoken words (a voice lock set, a spirit bound to a place, a computer found to answer): set_prop listens on it, to true or a few words on what it does.\n\
              - Something the world itself will do later because of this (a guard due back, a fuse burning down): put it in later, and it will happen then, with any state_changes it makes (a door locking itself). Characters' own choices never go there. inspect looks up anything or anyone elsewhere.\n\
              - The world can be changed by anyone with the power to change it. Something damaged, built, carved or left behind that should stay part of the scene: create it as an item with props fixed=true (rubble, a scorch mark, a carved sigil), or set_prop or destroy what's there. A wall smashed through, a tunnel dug, a portal opened: open_way, to the place it leads into if it exists, or with a hint for somewhere new. A door torn off or a passage caved in: set_prop on the exit or destroy it. Changes to things and people last too: set_prop or rename them, and when a change alters how a place, a thing or a person looks as a whole (a fire, a flood, a ceiling fallen in, a blade reforged, a face scarred, someone turned to stone), ask for it to be redescribed with redescribe, saying what changed and how many recent events to read. Only rule a change the actor really could make.\n\
              - Do not invent major new places or people except as above. Stay consistent with the established facts and recent events; do not contradict them.\n\
@@ -2054,7 +2148,9 @@ impl Resolver {
             if resolve_id.is_some() || has_text_ruling {
                 let problem = match parse_ruling(&out.response) {
                     Err(e) => e,
-                    Ok(ruling) => match self.apply_ruling(work, pending, &ruling, call, res) {
+                    Ok(mut ruling) => match fold_stray_changes(&mut ruling).and_then(|()| {
+                        self.apply_ruling(work, pending, &ruling, call, res, bad == 0)
+                    }) {
                         Ok(()) => {
                             let loc_id = loc.clone();
                             for f in ruling.facts.into_iter().filter(|f| !f.trim().is_empty()) {
@@ -2242,6 +2338,7 @@ impl Resolver {
         ruling: &Ruling,
         call: Option<LlmCallId>,
         res: &mut Resolution,
+        check_claims: bool,
     ) -> Result<(), String> {
         let mut next = work.clone();
         let mut effects = Vec::new();
@@ -2275,6 +2372,13 @@ impl Resolver {
                 })
                 .collect::<Result<_, _>>()?;
             let mut ops = ops;
+            // Asked once per ruling: a second insistence stands.
+            if check_claims
+                && let Some(p) =
+                    claimed_gone(&next, &s.actor, &[&o.actor_text, &o.public_text], &ops)
+            {
+                return Err(p);
+            }
             let learners: Vec<(EntityId, EntityId)> = o
                 .introduced_to
                 .iter()
