@@ -62,6 +62,9 @@ pub struct Resolution {
     pub reviewed: Option<(String, Option<LlmCallId>)>,
     /// Things set to happen later: (place, after how long, what happens).
     pub later: Vec<(EntityId, WorldDuration, String, Option<LlmCallId>)>,
+    /// Places, items or people to redescribe: (which, how many recent events
+    /// to read, what changed).
+    pub redescribe: Vec<(EntityId, usize, String, Option<LlmCallId>)>,
 }
 
 fn outcome_kind(
@@ -568,6 +571,18 @@ struct Ruling {
     rulings: Vec<Precedent>,
     #[serde(default)]
     later: Vec<Later>,
+    #[serde(default)]
+    redescribe: Vec<Redescribe>,
+}
+
+/// A place whose description should be rewritten after a ruling.
+#[derive(Debug, Deserialize)]
+struct Redescribe {
+    #[serde(default, alias = "location")]
+    entity: Option<String>,
+    change: String,
+    #[serde(default)]
+    events: Option<usize>,
 }
 
 /// Something the world will do later because of this ruling.
@@ -639,7 +654,7 @@ fn resolve_tool() -> ToolDef {
                             "duration_seconds": {"type": "integer", "description": "How long the action takes in the world."},
                             "state_changes": {
                                 "type": "array",
-                                "description": "Changes to world state this outcome causes. Use only ids that exist. Ops: {\"op\":\"move_to\",\"entity\":id,\"container\":id} | {\"op\":\"set_prop\",\"entity\":id,\"key\":k,\"value\":v} (value null removes) | {\"op\":\"create\",\"id\":new_id,\"kind\":\"item\",\"name\":n,\"container\":id,\"props\":{\"description\":d}} | {\"op\":\"destroy\",\"entity\":id} | {\"op\":\"rename\",\"entity\":id,\"name\":n}",
+                                "description": "Changes to world state this outcome causes. Use only ids that exist. Ops: {\"op\":\"move_to\",\"entity\":id,\"container\":id} | {\"op\":\"set_prop\",\"entity\":id,\"key\":k,\"value\":v} (value null removes) | {\"op\":\"create\",\"id\":new_id,\"kind\":\"item\",\"name\":n,\"container\":id,\"props\":{\"description\":d}} | {\"op\":\"destroy\",\"entity\":id} | {\"op\":\"rename\",\"entity\":id,\"name\":n} | {\"op\":\"open_way\",\"name\":n,\"to\":existing_place_id,\"back_name\":n,\"direction\":d,\"description\":d} (a new way out of this place into one that exists, with a way back unless \"one_way\":true) | {\"op\":\"open_way\",\"name\":n,\"hint\":what_lies_beyond,\"description\":d} (a way to somewhere new, made when someone first goes through). open_way also takes from (default here), hidden, travel_secs.",
                                 "items": {"type": "object"}
                             },
                             "observers": {"type": "object", "description": "Optional per-observer text, keyed by character id, overriding public_text. Empty string means that observer notices nothing.", "additionalProperties": {"type": "string"}},
@@ -654,6 +669,11 @@ fn resolve_tool() -> ToolDef {
                     "location": {"type": "string", "description": "The place's id; default where these attempts happen."},
                     "text": {"type": "string", "description": "What happens, as people there would perceive it, third person."}
                 }, "required": ["after_seconds", "text"]}},
+                "redescribe": {"type": "array", "description": "Places, things or people whose description no longer fits after these outcomes, to be rewritten by the worldbuilder from the old description and recent events: a place burned or flooded, a sword bent and blackened, someone scarred, soaked or transformed. For a small detail, set_prop description yourself instead. Optional.", "items": {"type": "object", "properties": {
+                    "entity": {"type": "string", "description": "The id of the place, item or character; default the place where these attempts happen."},
+                    "change": {"type": "string", "description": "What changed and how it looks now, briefly."},
+                    "events": {"type": "integer", "description": "How many recent events at the place the worldbuilder should read, counting these outcomes. Default 5."}
+                }, "required": ["change"]}},
                 "facts": {"type": "array", "items": {"type": "string"}, "description": "New, lasting facts about the world you established while ruling (names, histories, details). Optional."},
                 "rulings": {"type": "array", "description": "Non-obvious rulings later ones should agree with: how a power works, what something costs, what a skill allows. Optional.", "items": {"type": "object", "properties": {
                     "question": {"type": "string", "description": "The general question, e.g. \"Can a Coinshot push on metal inside a person's body?\""},
@@ -868,13 +888,46 @@ fn names_to_ids(mut v: Value, state: &WorldState) -> Value {
     v
 }
 
-/// Check and tidy the referee's create ops: enforce the world's policy, give each
-/// new entity a fresh id (renaming references to it in the same outcome), and
-/// mark it improvised.
+/// A fresh id for something new called `src`: a slug of it, numbered if taken.
+fn fresh_id(
+    src: &str,
+    state: &WorldState,
+    taken: &mut std::collections::BTreeSet<String>,
+) -> String {
+    let slug: String = src
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let slug = slug.trim_matches('_').to_owned();
+    let slug = ["a_", "an_", "the_"]
+        .iter()
+        .find_map(|a| slug.strip_prefix(a).map(str::to_owned))
+        .unwrap_or(slug);
+    let base = if slug.is_empty() {
+        "thing".into()
+    } else {
+        slug
+    };
+    let mut id = base.clone();
+    let mut n = 2;
+    while state.get(&EntityId::from(id.as_str())).is_some() || taken.contains(&id) {
+        id = format!("{base}_{n}");
+        n += 1;
+    }
+    taken.insert(id.clone());
+    id
+}
+
+/// Check and tidy the referee's changes: enforce the world's policy on new
+/// things, give each new thing a fresh id (renaming later references to it),
+/// and turn each `open_way` into the exits it makes. `here` is where the
+/// attempt happens.
 fn sanitize_creates(
     changes: &[Value],
     state: &WorldState,
     policy: Improvise,
+    here: Option<&EntityId>,
 ) -> Result<Vec<Value>, String> {
     const REFS: &[&str] = &[
         "entity",
@@ -898,66 +951,182 @@ fn sanitize_creates(
                     o.insert((*key).to_owned(), Value::String(new.clone()));
                 }
             }
-            if o.get("op").and_then(Value::as_str) == Some("create") {
-                if policy == Improvise::Strict {
-                    return Err("this world allows no new objects; rule that it isn't there".into());
-                }
-                let kind = o.get("kind").and_then(Value::as_str).unwrap_or("item");
-                if kind != "item" {
-                    return Err(format!("only items may be created, not {kind}"));
-                }
-                let name = o
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_owned();
-                if name.is_empty() {
-                    return Err("a created item needs a name".into());
-                }
-                let asked = o.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
-                let base: String = {
-                    let src = if asked.trim().is_empty() {
-                        name.as_str()
-                    } else {
-                        asked.as_str()
-                    };
-                    let slug: String = src
-                        .to_lowercase()
-                        .chars()
-                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                        .collect();
-                    let slug = slug.trim_matches('_').to_owned();
-                    let slug = ["a_", "an_", "the_"]
-                        .iter()
-                        .find_map(|a| slug.strip_prefix(a).map(str::to_owned))
-                        .unwrap_or(slug);
-                    if slug.is_empty() {
-                        "thing".into()
-                    } else {
-                        slug
+            match o.get("op").and_then(Value::as_str) {
+                Some("open_way") => {
+                    let o = names_to_ids(Value::Object(o.clone()), state);
+                    let asked = o.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+                    let made = open_way(&o, state, policy, here, &mut taken)?;
+                    if let Some(id) = made.first().and_then(|c| c["id"].as_str())
+                        && !asked.trim().is_empty()
+                        && asked != id
+                    {
+                        renames.insert(asked, id.to_owned());
                     }
-                };
-                let mut id = base.clone();
-                let mut n = 2;
-                while state.get(&EntityId::from(id.as_str())).is_some() || taken.contains(&id) {
-                    id = format!("{base}_{n}");
-                    n += 1;
+                    out.extend(made);
+                    continue;
                 }
-                taken.insert(id.clone());
-                if asked != id {
-                    renames.insert(asked, id.clone());
+                Some("create") => {}
+                _ => {
+                    out.push(v);
+                    continue;
                 }
-                o.insert("id".into(), Value::String(id));
-                o.insert("kind".into(), Value::String("item".into()));
-                let props = o.entry("props").or_insert_with(|| json!({}));
-                if !props.is_object() {
-                    *props = json!({});
-                }
-                props["improvised"] = Value::Bool(true);
             }
+            if policy == Improvise::Strict {
+                return Err("this world allows no new objects; rule that it isn't there".into());
+            }
+            let kind = o.get("kind").and_then(Value::as_str).unwrap_or("item");
+            if kind == "exit" {
+                return Err("make a new way out with open_way, not create".into());
+            }
+            if kind != "item" {
+                return Err(format!("only items may be created, not {kind}"));
+            }
+            let name = o
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if name.is_empty() {
+                return Err("a created item needs a name".into());
+            }
+            let asked = o.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+            let src = if asked.trim().is_empty() {
+                name.clone()
+            } else {
+                asked.clone()
+            };
+            let id = fresh_id(&src, state, &mut taken);
+            if asked != id {
+                renames.insert(asked, id.clone());
+            }
+            o.insert("id".into(), Value::String(id));
+            o.insert("kind".into(), Value::String("item".into()));
+            let props = o.entry("props").or_insert_with(|| json!({}));
+            if !props.is_object() {
+                *props = json!({});
+            }
+            props["improvised"] = Value::Bool(true);
         }
         out.push(v);
+    }
+    Ok(out)
+}
+
+/// The create and link ops for a new way out: from a place to another place
+/// that exists (with a way back unless it is one way), or to somewhere new
+/// that the worldbuilder makes when someone first goes through.
+fn open_way(
+    o: &Value,
+    state: &WorldState,
+    policy: Improvise,
+    here: Option<&EntityId>,
+    taken: &mut std::collections::BTreeSet<String>,
+) -> Result<Vec<Value>, String> {
+    let text = |k: &str| {
+        o.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let place = |r: &str, what: &str| -> Result<EntityId, String> {
+        match state.get(&EntityId::from(r)) {
+            Some(e) if e.kind == EntityKind::Location => Ok(e.id.clone()),
+            _ => Err(format!("open_way {what}: {r} is not a place")),
+        }
+    };
+    let from = match text("from") {
+        Some(f) => place(f, "from")?,
+        None => here
+            .cloned()
+            .ok_or("open_way needs from: the place the new way leads out of")?,
+    };
+    let name = text("name").ok_or("open_way needs a name, e.g. \"a ragged hole in the wall\"")?;
+    let to = text("to").map(|t| place(t, "to")).transpose()?;
+    let hint = text("hint");
+    if to.is_none() && hint.is_none() {
+        return Err(
+            "open_way needs to (an existing place's id) or hint (what lies beyond, for a new place)"
+                .into(),
+        );
+    }
+    if to.is_none() && policy == Improvise::Strict {
+        return Err(
+            "this world allows no new places; a way out can only lead somewhere that exists".into(),
+        );
+    }
+    if to.as_ref() == Some(&from) {
+        return Err("open_way to: a way out can't lead back into the same place".into());
+    }
+    let travel = o
+        .get("travel_secs")
+        .and_then(Value::as_i64)
+        .unwrap_or(if to.is_some() { 10 } else { 60 })
+        .clamp(1, 6 * 3600);
+    let hidden = o.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+    let mut out = Vec::new();
+    let mut way = |out: &mut Vec<Value>,
+                   id_src: &str,
+                   name: &str,
+                   from: &EntityId,
+                   target: Value,
+                   direction: Option<&str>,
+                   description: Option<&str>| {
+        let id = fresh_id(id_src, state, taken);
+        let mut props = json!({"travel_secs": travel, "improvised": true});
+        if let Some(d) = direction {
+            props["direction"] = json!(d);
+        }
+        if let Some(d) = description {
+            props["description"] = json!(d);
+        }
+        if hidden {
+            props["hidden"] = json!(true);
+            props["revealed_to"] = json!([]);
+        }
+        out.push(json!({"op": "create", "id": id, "kind": "exit", "name": name, "container": null, "props": props}));
+        out.push(json!({"op": "link", "exit": id, "from": from, "to": target}));
+    };
+    let src = text("id").unwrap_or(name);
+    match &to {
+        Some(to) => {
+            way(
+                &mut out,
+                src,
+                name,
+                &from,
+                json!({"kind": "location", "id": to}),
+                text("direction"),
+                text("description"),
+            );
+            if !o.get("one_way").and_then(Value::as_bool).unwrap_or(false) {
+                let from_name = state.get(&from).map(|f| f.name.clone()).unwrap_or_default();
+                let back_name = text("back_name")
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("the way through to {from_name}"));
+                let back_dir = text("back_direction")
+                    .map(str::to_owned)
+                    .or_else(|| crate::worldbuild::opposite(text("direction")));
+                way(
+                    &mut out,
+                    &format!("{src}_back"),
+                    &back_name,
+                    to,
+                    json!({"kind": "location", "id": from}),
+                    back_dir.as_deref(),
+                    text("back_description").or(text("description")),
+                );
+            }
+        }
+        None => way(
+            &mut out,
+            src,
+            name,
+            &from,
+            json!({"kind": "stub", "hint": hint.unwrap_or_default()}),
+            text("direction"),
+            text("description"),
+        ),
     }
     Ok(out)
 }
@@ -1391,7 +1560,8 @@ impl Resolver {
              - {improvise}\n\
              - Change the world only through state_changes, using ids that exist. Opening a container: set_prop closed=false. Unlocking: set_prop locked=false. Revealing something hidden: set_prop hidden=null. Someone finds a hidden way out that others haven't: add their id to its revealed_to list instead. Picking something up: move_to the character. Someone dies: set_prop dead=true on them (only for death, not for being hurt or knocked out).\n\
              - Something the world itself will do later because of this (a guard due back, a fuse burning down): put it in later, and it will happen then. Characters' own choices never go there. inspect looks up anything or anyone elsewhere.\n\
-             - Do not invent major new places or people. Stay consistent with the established facts and recent events; do not contradict them.\n\
+             - The world can be changed by anyone with the power to change it. Something damaged, built, carved or left behind that should stay part of the scene: create it as an item with props fixed=true (rubble, a scorch mark, a carved sigil), or set_prop or destroy what's there. A wall smashed through, a tunnel dug, a portal opened: open_way, to the place it leads into if it exists, or with a hint for somewhere new. A door torn off or a passage caved in: set_prop on the exit or destroy it. Changes to things and people last too: set_prop or rename them, and when a change alters how a place, a thing or a person looks as a whole (a fire, a flood, a ceiling fallen in, a blade reforged, a face scarred, someone turned to stone), ask for it to be redescribed with redescribe, saying what changed and how many recent events to read. Only rule a change the actor really could make.\n\
+             - Do not invent major new places or people except as above. Stay consistent with the established facts and recent events; do not contradict them.\n\
              - actor_text is addressed to the actor in the second person (\"You...\"). public_text is plain third person about the actor. observers text is addressed to that observer in the second person.\n\
              - Describe only what each person can perceive. Never decide how anyone other than the actor feels, reacts, speaks or what they do: each character decides that on their own turn.\n\
              - Describe only the actor's own action and its immediate result, and only within duration_seconds. Don't skip ahead in time or narrate what happens afterwards.\n\
@@ -1601,6 +1771,31 @@ impl Resolver {
                                     call,
                                 ));
                             }
+                            for r in ruling.redescribe {
+                                if r.change.trim().is_empty() {
+                                    continue;
+                                }
+                                let place = r
+                                    .entity
+                                    .as_deref()
+                                    .and_then(|p| {
+                                        let v = names_to_ids(json!({"entity": p.trim()}), work);
+                                        v["entity"].as_str().map(EntityId::from)
+                                    })
+                                    .filter(|p| {
+                                        work.get(p).is_some_and(|e| e.kind != EntityKind::Exit)
+                                    })
+                                    .unwrap_or_else(|| loc.clone());
+                                if res.redescribe.iter().any(|(p, ..)| p == &place) {
+                                    continue;
+                                }
+                                res.redescribe.push((
+                                    place,
+                                    r.events.unwrap_or(5).clamp(1, 40),
+                                    r.change.trim().to_owned(),
+                                    call,
+                                ));
+                            }
                             for p in ruling.rulings {
                                 if !p.question.trim().is_empty() && !p.answer.trim().is_empty() {
                                     res.rulings.push((
@@ -1670,7 +1865,12 @@ impl Resolver {
             let Some(o) = ruling.outcomes.iter().find(|o| o.actor == s.actor.as_str()) else {
                 return Err(format!("no outcome for actor {}", s.actor));
             };
-            let changes = sanitize_creates(&o.state_changes, &next, self.improvise)?;
+            let changes = sanitize_creates(
+                &o.state_changes,
+                &next,
+                self.improvise,
+                next.location_of(&s.actor),
+            )?;
             let ops: Vec<StateOp> = changes
                 .iter()
                 .map(|v| {
@@ -2000,7 +2200,7 @@ mod tests {
             json!({"op": "move_to", "entity": "lantern", "container": "tobin"}),
             json!({"op": "create", "name": "a tallow candle", "container": "shrine", "props": {"description": "Stubby."}}),
         ];
-        let out = sanitize_creates(&ops, &s, Improvise::Mundane).unwrap();
+        let out = sanitize_creates(&ops, &s, Improvise::Mundane, None).unwrap();
         // "lantern" is taken by the hooded lantern, so the mug gets lantern_2,
         // and the move that referred to it follows.
         assert_eq!(out[0]["id"], "lantern_2");
@@ -2018,11 +2218,47 @@ mod tests {
             Some("tobin".into())
         );
 
-        assert!(sanitize_creates(&ops, &s, Improvise::Strict).is_err());
+        assert!(sanitize_creates(&ops, &s, Improvise::Strict, None).is_err());
         let person = vec![
             json!({"op": "create", "kind": "character", "name": "a stranger", "container": "tavern"}),
         ];
-        assert!(sanitize_creates(&person, &s, Improvise::Free).is_err());
+        assert!(sanitize_creates(&person, &s, Improvise::Free, None).is_err());
+    }
+
+    #[test]
+    fn new_ways_out_lead_somewhere_real_or_somewhere_new() {
+        let s = world();
+        let tavern = EntityId::from("tavern");
+        // A portal to somewhere nobody has been: an unexplored way, one way.
+        let portal = vec![
+            json!({"op": "open_way", "name": "a shimmering portal", "hint": "a pocket demiplane of mirrors"}),
+        ];
+        let out = sanitize_creates(&portal, &s, Improvise::Mundane, Some(&tavern)).unwrap();
+        assert_eq!(out.len(), 2);
+        let typed: Vec<StateOp> = out
+            .into_iter()
+            .map(|v| serde_json::from_value(v).unwrap())
+            .collect();
+        let mut s2 = s.clone();
+        s2.apply_all(&typed).unwrap();
+        let p = s2.get(&"shimmering_portal".into()).unwrap();
+        assert_eq!(p.container, Some(tavern.clone()));
+        assert!(matches!(&p.target, Some(ExitTarget::Stub { hint }) if hint.contains("mirrors")));
+        // Strict worlds allow no new places, but a hole into the next room is fine.
+        assert!(sanitize_creates(&portal, &s, Improvise::Strict, Some(&tavern)).is_err());
+        let hole = vec![
+            json!({"op": "open_way", "name": "a hole in the wall", "to": "shrine", "hidden": true}),
+        ];
+        let out = sanitize_creates(&hole, &s, Improvise::Strict, Some(&tavern)).unwrap();
+        assert_eq!(out.len(), 4, "there and back: {out:?}");
+        assert_eq!(out[2]["props"]["hidden"], true);
+        // Nowhere to go, or nowhere real.
+        let lost = vec![json!({"op": "open_way", "name": "a crack"})];
+        assert!(sanitize_creates(&lost, &s, Improvise::Free, Some(&tavern)).is_err());
+        let bad = vec![json!({"op": "open_way", "name": "a crack", "to": "atlantis"})];
+        assert!(sanitize_creates(&bad, &s, Improvise::Free, Some(&tavern)).is_err());
+        let exit = vec![json!({"op": "create", "kind": "exit", "name": "a door"})];
+        assert!(sanitize_creates(&exit, &s, Improvise::Free, Some(&tavern)).is_err());
     }
 
     #[test]
