@@ -11,6 +11,7 @@ type = "anthropic"
 api_key_env = "ANTHROPIC_API_KEY"
 max_concurrency = 4
 # requests_per_minute = 50
+# timeout_secs = 1800    # how long to wait for one call (30 minutes by default)
 
 # Any OpenAI-compatible server: OpenAI, OpenRouter, vLLM, llama.cpp, Ollama...
 [backends.local]
@@ -53,6 +54,9 @@ backend = "local"
 model = "llama3.1"
 price_per_mtok = { input = 0.0, output = 0.0 }
 max_output_tokens = 4000
+# A slow local model writing a whole world can need longer than the backend's
+# timeout; a profile's own timeout_secs overrides it.
+# timeout_secs = 3600
 
 # Embeddings for memory recall. Optional: without an `embedding` role, recall
 # matches shared words instead.

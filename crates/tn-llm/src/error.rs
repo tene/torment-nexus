@@ -33,6 +33,11 @@ pub enum LlmError {
     },
     #[error("network error talking to {backend}: {message}")]
     Network { backend: String, message: String },
+    /// Not retried: a call that ran out of time would likely do so again.
+    #[error(
+        "{backend} took too long to answer; raise `timeout_secs` on the model profile or the backend in Settings"
+    )]
+    Timeout { backend: String },
     #[error("could not decode response from {backend}: {message}")]
     Decode { backend: String, message: String },
     #[error("{backend} does not support {what}")]

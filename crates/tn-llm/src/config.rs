@@ -45,7 +45,9 @@ pub struct BackendConfig {
     pub max_concurrency: usize,
     /// Maximum requests started per minute. `None` means unlimited.
     pub requests_per_minute: Option<u32>,
-    /// HTTP timeout in seconds.
+    /// Seconds to wait for one call before giving up (30 minutes by default,
+    /// for long generations on slow local models). A profile's own
+    /// `timeout_secs` overrides it.
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
 }
@@ -55,7 +57,7 @@ fn default_concurrency() -> usize {
 }
 
 fn default_timeout() -> u64 {
-    600
+    1800
 }
 
 impl BackendConfig {
@@ -131,6 +133,17 @@ pub struct ModelProfile {
     pub effort: Option<String>,
     /// Anthropic server-side refusal fallbacks, such as `"default"`.
     pub fallbacks: Option<String>,
+    /// Seconds to wait for one call before giving up, overriding the
+    /// backend's `timeout_secs`. Long generations on slow models need more.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+impl ModelProfile {
+    /// The per-call timeout this profile sets, if any.
+    pub fn timeout(&self) -> Option<std::time::Duration> {
+        self.timeout_secs.map(std::time::Duration::from_secs)
+    }
 }
 
 fn default_max_output() -> u32 {

@@ -56,7 +56,10 @@ is documented in [docs/world-format.md](docs/world-format.md).
 uses, model profiles (the model field lists what the backend's models endpoint
 offers, searchable as you type), backends, the budget, or the whole file. Edits
 keep the file's comments, are checked before they're written, and apply at
-once, with no restart or new sign-in; runs already going keep their models.
+once, with no restart or new sign-in; runs already going keep their models. Each
+backend and profile has a **timeout** (seconds to wait for one call: 30
+minutes by default, set on the backend, or per profile to override it); a call
+that times out isn't retried.
 
 Signed in, the Worlds page has a **Delete world** button beside each world. It
 asks first, and refuses while a run is going (it pauses the run, so try again

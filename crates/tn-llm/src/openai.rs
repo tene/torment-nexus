@@ -236,7 +236,11 @@ impl LlmBackend for OpenAiBackend {
         max_tokens: u32,
     ) -> Result<CompletionResponse, LlmError> {
         let body = request_body(profile, req, max_tokens);
-        let v = post_json(&self.name, self.post("chat/completions"), &body).await?;
+        let mut http = self.post("chat/completions");
+        if let Some(t) = profile.timeout() {
+            http = http.timeout(t);
+        }
+        let v = post_json(&self.name, http, &body).await?;
         parse_response(&self.name, &v)
     }
 
@@ -293,6 +297,7 @@ mod tests {
             max_output_tokens: 1000,
             effort: None,
             fallbacks: None,
+            timeout_secs: None,
         }
     }
 

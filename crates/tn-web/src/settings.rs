@@ -207,6 +207,7 @@ fn forms(cfg: &TormentConfig) -> String {
                <span class=muted>cache read $</span><input type=text name=cache_read value='{cache}' class=n placeholder='10%'>\
                <span class=muted>max output</span><input type=text name=max_output_tokens value='{max}' class=n>\
                <span class=muted>effort</span><select name=effort>{efforts}</select>\
+               <span class=muted>timeout s</span><input type=text name=timeout_secs value='{timeout}' class=n placeholder='backend'>\
                <button class=primary>{save}</button>{delete}</div></form>",
             name_field = match name {
                 Some(n) => format!(
@@ -222,6 +223,10 @@ fn forms(cfg: &TormentConfig) -> String {
             output = num(p.map(|p| p.price.output)),
             cache = num(p.and_then(|p| p.price.cache_read)),
             max = p.map(|p| p.max_output_tokens).unwrap_or(8000),
+            timeout = p
+                .and_then(|p| p.timeout_secs)
+                .map(|t| t.to_string())
+                .unwrap_or_default(),
             save = if name.is_some() {
                 "Save"
             } else {
@@ -260,6 +265,7 @@ fn forms(cfg: &TormentConfig) -> String {
                <input type=text name=base_url value='{url}' placeholder='base URL (https://api.anthropic.com by default for anthropic)'></div>\
              <div class=row><span class=muted>key in $</span><input type=text name=api_key_env value='{env}' class='n w' placeholder='ENV_VAR'> {key}\
                <span class=muted>at once</span><input type=text name=max_concurrency value='{conc}' class=n>\
+               <span class=muted>timeout s</span><input type=text name=timeout_secs value='{timeout}' class=n placeholder='1800'>\
                <button class=primary>{save}</button>{extra}</div></form>",
             name_field = match name {
                 Some(n) => format!(
@@ -278,6 +284,12 @@ fn forms(cfg: &TormentConfig) -> String {
             url = esc(b.and_then(|b| b.base_url.as_deref()).unwrap_or("")),
             env = esc(b.and_then(|b| b.api_key_env.as_deref()).unwrap_or("")),
             conc = b.map(|b| b.max_concurrency).unwrap_or(4),
+            // Blank for the default, so saving doesn't pin it.
+            timeout = b
+                .map(|b| b.timeout_secs)
+                .filter(|t| *t != 1800)
+                .map(|t| t.to_string())
+                .unwrap_or_default(),
             save = if name.is_some() {
                 "Save"
             } else {
@@ -407,6 +419,19 @@ fn opt_money(f: &[(String, String)], k: &str, what: &str) -> Result<Option<f64>,
     }
 }
 
+/// An optional timeout in whole seconds; empty means the default.
+fn secs(f: &[(String, String)]) -> Result<Option<u64>, String> {
+    match field(f, "timeout_secs") {
+        "" => Ok(None),
+        v => v
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .map(Some)
+            .ok_or_else(|| format!("the timeout must be a whole number of seconds, not {v:?}")),
+    }
+}
+
 /// The edits a settings form asks for, and what to call them.
 fn edits(f: &[(String, String)]) -> Result<(Vec<Edit>, String), String> {
     let name = field(f, "name").to_owned();
@@ -453,6 +478,7 @@ fn edits(f: &[(String, String)]) -> Result<(Vec<Edit>, String), String> {
                     cache_read: opt_money(f, "cache_read", "the cache read price")?,
                     max_output_tokens: max,
                     effort: Some(field(f, "effort").to_owned()).filter(|e| !e.is_empty()),
+                    timeout_secs: secs(f)?,
                 }],
                 format!("profile {name}"),
             )
@@ -472,6 +498,7 @@ fn edits(f: &[(String, String)]) -> Result<(Vec<Edit>, String), String> {
                     base_url: Some(field(f, "base_url").to_owned()).filter(|u| !u.is_empty()),
                     api_key_env: Some(field(f, "api_key_env").to_owned()).filter(|k| !k.is_empty()),
                     max_concurrency: conc,
+                    timeout_secs: secs(f)?,
                 }],
                 format!("backend {name}"),
             )
