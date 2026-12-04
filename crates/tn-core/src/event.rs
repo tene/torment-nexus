@@ -175,6 +175,11 @@ pub enum Intent {
     Move {
         exit: EntityId,
     },
+    /// Move within the place: to a spot ("the bar"), or to someone or
+    /// something there.
+    Approach {
+        to: String,
+    },
     Take {
         item: EntityId,
     },

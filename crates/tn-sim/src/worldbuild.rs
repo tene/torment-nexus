@@ -127,6 +127,12 @@ struct NewStub {
 struct Detail {
     description: String,
     #[serde(default)]
+    outdoors: bool,
+    #[serde(default)]
+    light: Option<String>,
+    #[serde(default)]
+    spots: Vec<String>,
+    #[serde(default)]
     items: Vec<NewItem>,
     #[serde(default)]
     people: Vec<NewPerson>,
@@ -189,6 +195,9 @@ fn detail_tool() -> ToolDef {
             "type": "object",
             "properties": {
                 "description": {"type": "string", "description": "What anyone there sees: layout, fixed scenery, notable features, and which way each way out lies. Two to five sentences."},
+                "spots": {"type": "array", "items": {"type": "string"}, "description": "For a room where it matters where people stand, two to five named spots within it, as phrases: \"at the bar\", \"by the hearth\", \"behind the curtain\". Leave out for small or open places."},
+                "outdoors": {"type": "boolean", "description": "True if it is under the open sky: lit by day, dark at night, with weather."},
+                "light": {"type": "string", "enum": ["bright", "dim", "dark"], "description": "Only for a place lit the same at every hour: \"dark\" for a windowless cellar or cave, \"dim\" for a candlelit crypt. Leave out otherwise."},
                 "items": {"type": "array", "description": "Things worth handling or searching, zero to four.", "items": {"type": "object", "properties": {"name": {"type": "string", "description": "Reads naturally in a sentence: \"a rusted lantern\"."}, "description": {"type": "string"}, "hidden": {"type": "boolean"}, "fixed": {"type": "boolean"}, "container": {"type": "boolean"}}, "required": ["name", "description"]}},
                 "people": {"type": "array", "description": "People who belong here, zero to two. Only where someone plausibly would be.", "items": {"type": "object", "properties": {"name": {"type": "string"}, "looks": {"type": "string", "description": "A short look for strangers: \"a stooped miller dusted with flour\"."}, "description": {"type": "string"}, "sheet": {"type": "string", "description": "Who they are and what they can do."}, "goals": {"type": "string", "description": "What they want, in the second person."}}, "required": ["name", "description", "sheet", "goals"]}},
                 "facts": {"type": "array", "items": {"type": "string"}, "description": "Lasting facts this establishes about the place and area (names, histories, who owns what)."}
@@ -1052,6 +1061,26 @@ fn assemble(
 
     let mut props = Props::new();
     props.insert("description".into(), json!(detail.description.trim()));
+    if detail.outdoors {
+        props.insert("outdoors".into(), json!(true));
+    }
+    if let Some(l) = detail
+        .light
+        .as_deref()
+        .map(|l| l.trim().to_lowercase())
+        .filter(|l| ["bright", "dim", "dark"].contains(&l.as_str()))
+    {
+        props.insert("light".into(), json!(l));
+    }
+    let spots: Vec<&str> = detail
+        .spots
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !spots.is_empty() {
+        props.insert("spots".into(), json!(spots));
+    }
     props.insert("gist".into(), json!(plan.gist.trim()));
     props.insert("generated".into(), json!(true));
     if let Some((x, y)) = at {

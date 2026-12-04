@@ -38,6 +38,8 @@ paragraph.
 | `faction_hours` | Hours of world time between faction turns (default 24). See `[[faction]]`. |
 | `director` | The story director's intensity: `"off"` (the default), `"light"` (a look every 8 world hours, at most one action), `"medium"` (every 3 hours, two) or `"heavy"` (every hour, three). See below. |
 | `[world.time_travel]` | Who goes back in time instead of dying, and who can make save points. See below. |
+| `weather` | Kinds of weather outdoor places cycle through, a new one every six hours: `["clear", "overcast", "light rain", "fog"]`. Leave it out for no weather. |
+| `needs` | Whether characters grow hungry and tired as time passes (default `true`). Injuries heal either way. See character props below. |
 | `catalogs` | Catalog files to load, relative to the world file: `["catalogs/powers.toml"]`. See `[[entry]]`. Only `tn import` reads files; the definition stored with the world includes their entries. |
 
 ```toml
@@ -115,6 +117,9 @@ summary keeps new places consistent with the old.
 | `description` | What anyone there sees: layout, fixed scenery, notable features, and which way the exits lie. Required. |
 | `region` | The id of the region it belongs to. |
 | `x`, `y` | Optional position in metres east and north. Places without them are laid out from their exits' directions and travel times, so they are rarely needed. |
+| `outdoors` | `true` for a place under the open sky: bright by day (07:00 to 19:00), dim at twilight, dark at night, and showing the weather. |
+| `spots` | Named spots within the place, as phrases: `["at the bar", "by the hearth", "in the corner booth"]`. People, items and exits can have a `spot` prop saying where they are. To touch, grab, strike or hand something to someone you must be at their spot (the `approach` action moves you; taking or giving something crosses over by itself), and someone at the same spot as a whisperer catches the words. A spot someone approaches that isn't listed is added to the list (in a `strict` world the referee first decides whether it's there). An exit's `spot` is where people arrive through it. Leave it out where it doesn't matter. |
+| `light` | `"bright"`, `"dim"` or `"dark"` at every hour: a windowless cellar or cave is `"dark"`. Leave it out for a lit indoor place. |
 | `props` | Optional table of extra properties. |
 
 ## `[[exit]]`
@@ -190,6 +195,11 @@ Item props:
   cloak). Taking it off ends it.
 - `sees_invisible = true`: when worn, the wearer sees invisible people (a
   monocle, a charm).
+- `lit = true`: it gives light (a lantern, a torch, a hearth fire). Anything
+  lit in a dark place, carried or not, makes it dim enough to see by, and
+  whoever carries it can be seen in the dark.
+- `sees_in_dark = true`: when worn, the wearer sees in the dark (goggles, an
+  amulet).
 
 Fixed scenery that is only looked at can stay in the location's description;
 the referee can describe it, and under `improvise = "mundane"` can bring
@@ -238,6 +248,19 @@ Character props:
   their voice and footsteps.
 - `revealed_to = ["<character id>", ...]`: these people see them anyway.
 - `sees_invisible = true`: they see invisible people.
+- `sees_in_dark = true`: they see in the dark (a cat, a dwarf).
+- `injury`: 0 unhurt, 1 bruised, 2 wounded, 3 badly wounded, 4 dying, with
+  `wounds = "a cut across the forearm"` saying what. Levels 1 to 3 heal by one
+  each day; the referee decides whether the dying die.
+- `hunger` (0 fed to 3 starving) and `fatigue` (0 rested to 3 about to
+  collapse): they rise as time passes (hunger every eight hours, fatigue every
+  ten) when `[world] needs` is on, and the referee resets them for a meal or
+  sleep.
+- `asleep = true`: they are asleep. Sleepers notice only what would wake them
+  (their name, a shout, a touch) and wake on their own when rested.
+
+The character's own mind is told how their body feels, and others see
+whether someone is asleep, wounded or dying.
 
 All of these can change during a story: characters can try to hide, the
 referee rules on searches, spells and noises, and watchers can reveal someone

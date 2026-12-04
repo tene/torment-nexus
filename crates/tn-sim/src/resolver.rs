@@ -24,6 +24,7 @@ use crate::describe::{
     name_of,
 };
 use crate::perceive;
+use crate::positions;
 use crate::recognize;
 use crate::visibility;
 pub use tn_world::{DicePolicy, Improvise, Ruleset};
@@ -278,6 +279,9 @@ fn fast_path_with(
                 .collect();
             saw.push(actor.clone());
             ops.extend(crate::describe::reveal_exit(&e, &saw));
+            if state.get(actor).and_then(positions::spot_of).is_some() {
+                ops.push(positions::put(actor, None));
+            }
             // Leaving stops any watching at a way out.
             if state
                 .get(actor)
@@ -315,6 +319,45 @@ fn fast_path_with(
                 WorldDuration::secs(secs),
             )
         }
+        Intent::Approach { to } => {
+            let Some((spot, also)) = positions::target(state, actor, to) else {
+                return fail("Move where?".into());
+            };
+            if state
+                .get(actor)
+                .and_then(positions::spot_of)
+                .is_some_and(|s| s == spot)
+            {
+                return fail(format!("You are already {spot}."));
+            }
+            // A spot nobody named yet: the referee says whether it is there in
+            // a strict world; otherwise it is, and the place remembers it.
+            let new = also.is_none() && !positions::is_listed(state, &loc, &spot);
+            let named_here = positions::spots_at(state, &loc).contains(&spot);
+            if new && !named_here && improvise == Improvise::Strict {
+                return Fast::NeedsRuling;
+            }
+            // Moving about gives a hidden mover away.
+            let mut ops = visibility::end_hiding(state, actor);
+            if new && let Some(op) = positions::remember(state, &loc, &spot) {
+                ops.push(op);
+            }
+            ops.push(positions::put(actor, Some(&spot)));
+            if let Some(other) = &also {
+                ops.push(positions::put(other, Some(&spot)));
+            }
+            let before = state.clone();
+            if state.apply_all(&ops).is_err() {
+                return fail("You can't get there.".into());
+            }
+            simple(
+                &before,
+                ops,
+                format!("You move, and are now {spot}."),
+                format!("{who} moves, and is now {spot}."),
+                5,
+            )
+        }
         Intent::Take { item } => {
             let Some(id) = find(state, actor, item.as_str()) else {
                 // Something nobody listed: the referee may decide it is there,
@@ -345,21 +388,40 @@ fn fast_path_with(
                 Some(h) if h.id == loc || is_open_container(h) => {}
                 _ => return fail(format!("You can't reach {}.", e.name)),
             }
-            let ops = vec![StateOp::MoveTo {
+            // Something at another spot: cross to it first.
+            let there = holder
+                .as_ref()
+                .filter(|h| h.id != loc)
+                .unwrap_or(&e)
+                .clone();
+            let cross = positions::spot_of(&there)
+                .filter(|s| state.get(actor).and_then(positions::spot_of) != Some(*s))
+                .map(str::to_owned);
+            let mut ops = vec![StateOp::MoveTo {
                 entity: id.clone(),
                 container: actor.clone(),
             }];
+            if e.props.contains_key(positions::SPOT) {
+                ops.push(positions::put(&id, None));
+            }
+            if let Some(s) = &cross {
+                ops.push(positions::put(actor, Some(s)));
+            }
             let before = state.clone();
             if state.apply_all(&ops).is_err() {
                 return fail(format!("You can't take {}.", e.name));
             }
-            simple(
-                &before,
-                ops,
-                format!("You take {}.", e.name),
-                format!("{who} takes {}.", e.name),
-                3,
-            )
+            let (you, them) = match &cross {
+                Some(s) => (
+                    format!("You cross the room ({s}) and take {}.", e.name),
+                    format!("{who} crosses the room ({s}) and takes {}.", e.name),
+                ),
+                None => (
+                    format!("You take {}.", e.name),
+                    format!("{who} takes {}.", e.name),
+                ),
+            };
+            simple(&before, ops, you, them, if cross.is_some() { 6 } else { 3 })
         }
         Intent::Drop { item } => {
             let Some(id) = find(state, actor, item.as_str())
@@ -367,10 +429,13 @@ fn fast_path_with(
             else {
                 return fail(format!("You aren't carrying \"{item}\"."));
             };
-            let ops = vec![StateOp::MoveTo {
+            let mut ops = vec![StateOp::MoveTo {
                 entity: id.clone(),
                 container: loc.clone(),
             }];
+            if let Some(s) = state.get(actor).and_then(positions::spot_of) {
+                ops.push(positions::put(&id, Some(s)));
+            }
             let before = state.clone();
             state.apply_all(&ops).expect("held item can be dropped");
             let name = name_of(state, &id);
@@ -403,6 +468,12 @@ fn fast_path_with(
                 entity: id,
                 container: rec.clone(),
             });
+            // Someone at another spot: go over to them first.
+            if let Some(s) = state.get(&rec).and_then(positions::spot_of)
+                && state.get(actor).and_then(positions::spot_of) != Some(s)
+            {
+                ops.push(positions::put(actor, Some(s)));
+            }
             let before = state.clone();
             state.apply_all(&ops).expect("held item can be given");
             let mut overrides = BTreeMap::new();
@@ -1209,6 +1280,16 @@ fn truth_at(state: &WorldState, loc: &EntityId) -> String {
             description(l)
         ));
     }
+    let light = match crate::light::light_at(state, loc) {
+        crate::light::Light::Bright => "bright",
+        crate::light::Light::Dim => "dim",
+        crate::light::Light::Dark => "dark (nobody sees anyone without a light or darkvision)",
+    };
+    let sky = crate::light::sky_line(state, loc);
+    out.insert_str(
+        out.rfind("Contents:").unwrap_or(out.len()),
+        &format!("Light: {light}. {sky}\n"),
+    );
     walk(state, loc, 0, &mut out);
     let concealed = visibility::summary_at(state, loc);
     if !concealed.is_empty() {
@@ -1502,6 +1583,10 @@ impl Resolver {
                 "{who} tries to pick up \"{item}\" (not a listed thing: if it would plausibly be here, create it in their hands; otherwise it isn't here)"
             ),
             Intent::Take { item } => format!("{who} tries to pick up {item}"),
+            Intent::Approach { to } if for_referee => format!(
+                "{who} tries to move within the place to \"{to}\" (not a listed spot: if it is really here, set_prop spot on them to it, phrased like \"by the window\", and add it to the place's spots list; otherwise it isn't here)"
+            ),
+            Intent::Approach { to } => format!("{who} moves over to {to}"),
             other => format!("{who}: {other:?}"),
         }
     }
@@ -1598,6 +1683,9 @@ impl Resolver {
              - Describe only the actor's own action and its immediate result, and only within duration_seconds. Don't skip ahead in time or narrate what happens afterwards.\n\
              - Never write dialogue: no quoted speech in actor_text, public_text or observers. People speak only through their own say actions.\n\
              - Hiding and invisibility: someone hidden or invisible is unseen by everyone not listed as seeing them. Write public_text as seen by those who can see the actor; give anyone else who would notice something (a door opening by itself, footsteps, a voice) their own observers text without naming the actor, and \"\" for those who notice nothing.              A successful attempt to hide: set_prop hidden=true and revealed_to=[] on the actor (list in revealed_to anyone watching who would still know where they are). Someone spots a hidden or invisible person (a search, a noise, flour on the floor): add the spotter's id to that person's revealed_to, or set hidden=null if everyone can now see them. Magic that turns someone invisible: set_prop invisible=true (null ends it); an item that does it while worn has makes_invisible=true, and one that lets its wearer see the invisible has sees_invisible=true.              A hidden actor's hiding ends when they act openly (attacking, handling things in view, making noise) unless you set stays_hidden.\n\
+             - Positions: people, things and ways out may have a spot within the place (\"at the bar\", \"behind the curtain\"); the place's spots prop lists the named ones. Touching, grabbing, striking with a hand weapon, picking a pocket or handing something over needs the actor at the target's spot: if they aren't, they must cross first, which takes a moment and others may see it coming (rule the crossing, and set_prop spot on the actor). Someone who moves within the place, hides somewhere or is knocked across the room: set_prop spot. A new spot worth naming: add it to the place's spots list. Ranged attacks and speech reach across the room.\n\
+             - Light: a place's light prop is \"bright\", \"dim\" or \"dark\"; outdoors the daylight prop follows the clock. In the dark nobody sees anyone who carries no light (lit=true on a lantern or torch; set lit=false when it goes out), unless they have sees_in_dark. Rule what people can do in the dark accordingly: they fumble, can't read, can't tell who is who.\n\
+             - Bodies: characters have injury (0 unhurt, 1 bruised, 2 wounded, 3 badly wounded, 4 dying), hunger (0 fed to 3 starving) and fatigue (0 rested to 3 about to collapse). Weigh them: the hurt, starving and exhausted do worse. When someone is hurt, set_prop injury to the new level and wounds to what the injuries are; a dying person dies (dead=true) or is saved and set to 3. A real meal: hunger=0. Someone who lies down to sleep and can: asleep=true (the world wakes them when rested or disturbed, and makes them less tired). The world clock makes people hungrier and more tired and heals wounds slowly; don't do that yourself.\n\
              - Write people's real names; each observer will read the names of people they don't know as what those people look like. If an outcome lets someone learn the actor's name, list them in introduced_to.\n\
              - The location listing is complete: nobody else is present unless listed, and a portable object exists only if it is listed or you create it now. Any object your outcome hands to someone, sets down or leaves in the scene must be listed or created. You may describe fixed scenery from the place's description.\n\
              {mechanics}\n\
@@ -2306,6 +2394,55 @@ mod tests {
             fast_path_with(&mut s, &"mara".into(), &take, Improvise::Strict),
             Fast::Done(..)
         ));
+    }
+
+    #[test]
+    fn new_spots_are_remembered_or_ruled_on() {
+        let mut s = world();
+        s.apply_all(&[StateOp::SetProp {
+            entity: "square".into(),
+            key: "spots".into(),
+            value: json!(["by the well"]),
+        }])
+        .unwrap();
+        let go = |to: &str| Intent::Approach { to: to.into() };
+        // A strict world asks the referee whether an unnamed spot is there.
+        assert!(matches!(
+            fast_path_with(
+                &mut s.clone(),
+                &"mara".into(),
+                &go("the fountain"),
+                Improvise::Strict
+            ),
+            Fast::NeedsRuling
+        ));
+        assert!(matches!(
+            fast_path_with(
+                &mut s.clone(),
+                &"mara".into(),
+                &go("the well"),
+                Improvise::Strict
+            ),
+            Fast::Done(..)
+        ));
+        // Otherwise it is there, and the place remembers it after Mara leaves.
+        // (The fast path applies its changes to the state it is given.)
+        assert!(matches!(
+            fast_path_with(
+                &mut s,
+                &"mara".into(),
+                &go("the fountain"),
+                Improvise::Mundane
+            ),
+            Fast::Done(..)
+        ));
+        assert_eq!(
+            positions::listed(&s, &"square".into()),
+            ["by the well", "by the fountain"]
+        );
+        s.apply_all(&[positions::put(&"mara".into(), None)])
+            .unwrap();
+        assert!(positions::spots_at(&s, &"square".into()).contains(&"by the fountain".to_owned()));
     }
 
     #[test]

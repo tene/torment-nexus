@@ -269,6 +269,12 @@ pub fn mind_tools(private: bool) -> Vec<ToolDef> {
         &["exit"],
     ));
     out.push(tool(
+        "approach",
+        "Move within where you are: to a spot (\"the bar\", \"the window\") or over to someone or something here, to be close enough to touch, hand things over or catch a whisper.",
+        json!({"to": s("A spot here, or the id or name of someone or something here.")}),
+        &["to"],
+    ));
+    out.push(tool(
         "take",
         "Pick something up.",
         json!({"item": s("Id or name.")}),
@@ -371,6 +377,12 @@ pub fn intent_from_tool(name: &str, input: &Value) -> Result<Intent, String> {
         },
         "move" => Intent::Move {
             exit: need("exit")?,
+        },
+        "approach" => Intent::Approach {
+            to: arg(input, "to")
+                .filter(|t| !t.trim().is_empty())
+                .ok_or("approach needs \"to\"")?
+                .to_owned(),
         },
         "take" => Intent::Take {
             item: need("item")?,

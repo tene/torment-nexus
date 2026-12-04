@@ -2,6 +2,7 @@
 //! on them, perception rules decide who learns what, and the engine runs the
 //! world clock.
 
+pub mod body;
 pub mod cartographer;
 pub mod channels;
 pub mod choices;
@@ -12,10 +13,12 @@ pub mod director;
 pub mod engine;
 pub mod factions;
 pub mod health;
+pub mod light;
 pub mod loops;
 pub mod memory;
 pub mod mind;
 pub mod perceive;
+pub mod positions;
 pub mod recognize;
 pub mod resolver;
 pub mod timetravel;
