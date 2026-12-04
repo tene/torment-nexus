@@ -58,6 +58,12 @@ offers, searchable as you type), backends, the budget, or the whole file. Edits
 keep the file's comments, are checked before they're written, and apply at
 once, with no restart or new sign-in; runs already going keep their models.
 
+Signed in, the Worlds page has a **Delete world** button beside each world. It
+asks first, and refuses while a run is going (it pauses the run, so try again
+once it stops). Deleting removes every branch, event and rendered story; the
+record of model calls, and so the budget, is kept, and a draft the world was
+imported from can be imported again.
+
 Signed in, a world's log page can also start a run (with its own spending cap
 and an optional beat limit) and pause it between beats. **Look around the
 world** walks from place to place showing everything as it is now, hidden things

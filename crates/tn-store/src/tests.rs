@@ -415,3 +415,70 @@ async fn call_log_round_trip_and_spend_survives_reopen() {
         6
     );
 }
+
+#[tokio::test]
+async fn deleting_a_world_removes_only_it() {
+    let (store, main) = seeded().await;
+    store
+        .append(
+            main.id,
+            speech("mara", "Hello."),
+            vec![PerceptionDraft::full(
+                EntityId::from("tobin"),
+                Sense::Sight,
+                "Mara says hello.",
+            )],
+        )
+        .await
+        .unwrap();
+    let side = store.fork(main.id, 2, "side").await.unwrap();
+    store
+        .append(side.id, speech("tobin", "Hi."), vec![])
+        .await
+        .unwrap();
+    let draft = store.create_draft("a test").await.unwrap();
+    store
+        .mark_draft_imported(&draft.id, &main.world.to_string())
+        .await
+        .unwrap();
+    let other = store.create_world("other").await.unwrap();
+    let keep = store.create_branch(other.id, "main").await.unwrap();
+    store
+        .append(
+            keep.id,
+            EventDraft::new(
+                WorldTime::EPOCH,
+                EventKind::StateChange(setup_ops()),
+                Visibility::System,
+            ),
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    store.delete_world(main.world).await.unwrap();
+    let names: Vec<String> = store
+        .worlds()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|w| w.name)
+        .collect();
+    assert_eq!(names, ["other"]);
+    assert!(store.branch(main.id).await.is_err());
+    assert!(store.branch(side.id).await.is_err());
+    for table in ["events", "perceptions", "snapshots"] {
+        let n: i64 = sqlx::query_scalar(&format!(
+            "SELECT COUNT(*) FROM {table} WHERE branch IN (?, ?)"
+        ))
+        .bind(main.id.to_string())
+        .bind(side.id.to_string())
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(n, 0, "{table}");
+    }
+    assert_eq!(store.draft(&draft.id).await.unwrap().unwrap().world, None);
+    let (_, state) = store.head_state(keep.id).await.unwrap();
+    assert!(state.get(&"mara".into()).is_some());
+}
