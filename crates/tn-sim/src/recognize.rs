@@ -180,7 +180,7 @@ pub fn by_alias<'a>(state: &'a WorldState, handle: &str) -> Option<&'a Entity> {
         .find(|e| e.kind == EntityKind::Character && alias(e) == handle)
 }
 
-fn capitalize(s: &str) -> String {
+pub fn capitalize(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
         Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),

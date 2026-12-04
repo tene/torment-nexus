@@ -204,6 +204,9 @@ Chosen 2026-12-04, in this order:
 - Done: scheduled world changes (`[[schedule]]`: at a time, daily, or once
   conditions hold; set props, relink exits, move things, announce, nudge
   characters), and referee rulings that change the world later.
+- Done: summoning (`[world] summons`): the referee can call people into
+  being for a character whose power or access allows it; they get minds,
+  may serve the summoner, and can fade after a time or on leaving a place.
 - Interruptible long actions: a long action or journey cut short when
   something happens.
 - Offscreen routines: cheap daily schedules for people nobody is watching

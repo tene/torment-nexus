@@ -120,6 +120,12 @@ pub struct WorldMeta {
     /// Whether the referee may add objects the world file doesn't list.
     #[serde(default)]
     pub improvise: Improvise,
+    /// How many summoned people one character may have at once, when their
+    /// powers, technology or authority let them call someone into being (a
+    /// summoning spell, a holodeck, a cloning vat). 0, the default: nobody
+    /// can.
+    #[serde(default)]
+    pub summons: u32,
     /// When the referee rolls dice.
     #[serde(default)]
     pub dice: DicePolicy,

@@ -29,6 +29,7 @@ paragraph.
 | `rules` | How the world works: genre, technology or magic, what ordinary people can and can't do. The referee rules by it and characters are told it. |
 | `tone` | The content profile: tone, and how explicit violence and other content may be. Used by the referee and the narrator. |
 | `improvise` | How freely the referee may bring unlisted objects into being when someone reaches for them: `"strict"` (never), `"mundane"` (everyday objects that plausibly belong, nothing valuable or important; the default), or `"free"` (anything plausible). |
+| `summons` | How many summoned people one character may have at once (default 0: nobody can summon). When it's above 0, someone whose power, technology or authority really lets them call a person into being (a summoning spell, a holodeck, a cloning vat) can do it, and the referee decides whether they can. Each summoned person becomes a real character with their own mind, who may serve their summoner, fade after a time, or vanish on leaving the place they were made in. See character props below. |
 | `ruleset` | The mechanics the referee rules by: `"narrative"` (prose rulings, a d20 with bands when a roll is called for; the default), `"d20"` (d20 + modifier against a difficulty class), or `"pbta"` (2d6 + stat: 10+, 7-9, 6-). Anything more specific goes in `[[rulebook]]`. |
 | `dice` | When the referee rolls: `"never"`, `"discretion"` (when an outcome is genuinely uncertain; the default) or `"contested"` (every opposed or uncertain attempt). Rolls are recorded in the log, and the referee must honour them. |
 | `chooser` | Who makes development choices: `"agent"` (the character's own mind; the default), `"human"` (you, on the Progress and choices page), or `"agent_proposes"` (the mind picks and explains, you confirm or change it). A choice or a character's `chooser` prop can override it. |
@@ -262,6 +263,11 @@ Character props:
 The character's own mind is told how their body feels, and others see
 whether someone is asleep, wounded or dying.
 
+- `summoned_by`, `serves`, `summoned_until`, `bound_to`: set on someone
+  summoned: who called them, whom they obey, the world time in milliseconds
+  when they fade away, and the place they vanish on leaving. What they carry
+  falls where they stood. The referee dismisses one early by setting
+  `summoned_until = 0`.
 - `feelings`: how they feel about others, by character id:
   `{ tobin = { score = -1, why = "waters the ale" } }`, from -3 (hatred)
   through 0 (neutral) to +3 (devoted). Usually left out: each character's own
