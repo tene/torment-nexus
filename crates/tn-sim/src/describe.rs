@@ -1,7 +1,7 @@
 //! Deterministic descriptions of what an observer can see, and resolving the names
 //! a mind uses ("the trapdoor", "Tobin") to entities.
 
-use tn_core::{Entity, EntityId, EntityKind, ExitTarget, WorldState};
+use tn_core::{Entity, EntityId, EntityKind, ExitTarget, StateOp, WorldState};
 
 use crate::recognize;
 
@@ -61,10 +61,52 @@ pub fn visible_items<'a>(state: &'a WorldState, loc: &EntityId) -> Vec<&'a Entit
     out
 }
 
+/// Every way out of `loc`, hidden or not: for the referee, sound and maps,
+/// never for a character's own view (see [`visible_exits`]).
 pub fn exits_at<'a>(state: &'a WorldState, loc: &EntityId) -> Vec<&'a Entity> {
     state
         .contents(loc)
         .filter(|e| e.kind == EntityKind::Exit)
+        .collect()
+}
+
+/// Whether `observer` knows of the way out `exit`: it isn't hidden, or they
+/// have found it (they are in its `revealed_to`).
+pub fn exit_seen(exit: &Entity, observer: &EntityId) -> bool {
+    !is_hidden(exit) || crate::visibility::revealed_to(exit).contains(observer)
+}
+
+/// The op that lets `who` know of a hidden way out (they used it, or watched
+/// someone use it), if any of them didn't already.
+pub fn reveal_exit(exit: &Entity, who: &[EntityId]) -> Option<StateOp> {
+    if !is_hidden(exit) {
+        return None;
+    }
+    let mut known = crate::visibility::revealed_to(exit);
+    let before = known.len();
+    for w in who {
+        if !known.contains(w) {
+            known.push(w.clone());
+        }
+    }
+    (known.len() > before).then(|| StateOp::SetProp {
+        entity: exit.id.clone(),
+        key: crate::visibility::REVEALED_TO.into(),
+        value: serde_json::json!(known),
+    })
+}
+
+/// The ways out of `loc` that `observer` knows of. Hidden ones stay out of
+/// sight until a ruling reveals them, to everyone (`hidden` removed) or to
+/// those who found them (`revealed_to`).
+pub fn visible_exits<'a>(
+    state: &'a WorldState,
+    loc: &EntityId,
+    observer: &EntityId,
+) -> Vec<&'a Entity> {
+    exits_at(state, loc)
+        .into_iter()
+        .filter(|e| exit_seen(e, observer))
         .collect()
 }
 
@@ -80,7 +122,7 @@ pub fn reachable<'a>(state: &'a WorldState, observer: &EntityId) -> Vec<&'a Enti
                 .filter(|c| crate::visibility::sees(state, observer, &c.id)),
         );
         out.extend(visible_items(state, &loc.id));
-        out.extend(exits_at(state, &loc.id));
+        out.extend(visible_exits(state, &loc.id, observer));
     }
     for held in state.contents(observer) {
         out.push(held);
@@ -253,7 +295,7 @@ pub fn look_around(state: &WorldState, observer: &EntityId) -> String {
         out.push_str("\nYou notice: ");
         out.push_str(&items.join(", "));
     }
-    let exits: Vec<String> = exits_at(state, &loc.id)
+    let exits: Vec<String> = visible_exits(state, &loc.id, observer)
         .into_iter()
         .map(|e| exit_label(state, e))
         .collect();
@@ -340,13 +382,40 @@ pub fn name_of(state: &WorldState, id: &EntityId) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tn_core::StateOp;
 
     fn world() -> WorldState {
         let wf = tn_world::WorldFile::parse(include_str!("../../../worlds/amulet.toml")).unwrap();
         let mut s = WorldState::new();
         s.apply_all(&wf.to_ops()).unwrap();
         s
+    }
+
+    #[test]
+    fn revealing_a_hidden_way_adds_only_new_finders() {
+        let mut s = world();
+        let ids = |v: &[&str]| v.iter().map(|&i| EntityId::from(i)).collect::<Vec<_>>();
+        let door = |s: &WorldState| s.get(&"trapdoor_back".into()).unwrap().clone();
+        assert!(
+            reveal_exit(&door(&s), &ids(&["mara"])).is_none(),
+            "not hidden"
+        );
+        s.apply(&StateOp::SetProp {
+            entity: "trapdoor_back".into(),
+            key: "hidden".into(),
+            value: serde_json::json!(true),
+        })
+        .unwrap();
+        let op = reveal_exit(&door(&s), &ids(&["mara"])).unwrap();
+        s.apply(&op).unwrap();
+        assert!(exit_seen(&door(&s), &"mara".into()));
+        assert!(!exit_seen(&door(&s), &"wren".into()));
+        assert!(reveal_exit(&door(&s), &ids(&["mara"])).is_none());
+        let op = reveal_exit(&door(&s), &ids(&["mara", "wren"])).unwrap();
+        s.apply(&op).unwrap();
+        assert_eq!(
+            crate::visibility::revealed_to(&door(&s)),
+            ids(&["mara", "wren"])
+        );
     }
 
     #[test]

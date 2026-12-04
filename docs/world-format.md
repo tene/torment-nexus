@@ -131,7 +131,7 @@ A one-way connection from one location to another, usually with its reverse.
 | `description` | Optional. |
 | `travel_secs` | Seconds to walk through. Default 10. A street door is 10, a village path 60-300, a road between villages thousands. |
 | `back`, `back_direction` | Also create the reverse exit from `to` back to `from`, with this name and direction. Almost every exit should have one. |
-| `props` | `locked = true` blocks passage until someone unlocks it; `key = "<item id>"` names the key that opens it; `hidden = true` keeps it out of sight until found. |
+| `props` | `locked = true` blocks passage until someone unlocks it; `key = "<item id>"` names the key that opens it; `hidden = true` keeps it out of sight (not listed, and nobody can take it) until found: the referee reveals it to whoever finds it, and anyone who sees someone use it learns of it. The reverse exit made by `back` is hidden too. |
 
 ### Unexplored exits
 

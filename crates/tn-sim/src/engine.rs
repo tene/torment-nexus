@@ -2392,10 +2392,26 @@ impl Engine {
             .as_ref()
             .map(|c| name_of(&state, c))
             .unwrap_or_default();
-        let ops = vec![tn_core::StateOp::MoveTo {
+        let mut ops = vec![tn_core::StateOp::MoveTo {
             entity: who.clone(),
             container: dest.clone(),
         }];
+        // Coming out of a hidden way shows it, from this side, to the
+        // traveller and to whoever sees them emerge.
+        if let Some(origin) = exit.container.as_ref() {
+            let mut saw: Vec<EntityId> = crate::describe::characters_at(&state, &dest)
+                .into_iter()
+                .map(|c| c.id.clone())
+                .filter(|c| c != who && crate::visibility::sees(&state, c, who))
+                .collect();
+            saw.push(who.clone());
+            for back in crate::describe::exits_at(&state, &dest) {
+                if matches!(&back.target, Some(tn_core::ExitTarget::Location { id }) if id == origin)
+                {
+                    ops.extend(crate::describe::reveal_exit(back, &saw));
+                }
+            }
+        }
         self.write(
             EventDraft::new(
                 self.now,
@@ -2803,6 +2819,8 @@ impl Engine {
             let perceptions: Vec<PerceptionDraft> = state
                 .contents(&place)
                 .filter(|c| c.kind == EntityKind::Character)
+                // A hidden way goes unnoticed until it is found.
+                .filter(|c| crate::describe::exit_seen(e, &c.id))
                 .map(|c| PerceptionDraft::full(c.id.clone(), tn_core::Sense::Sight, text.clone()))
                 .collect();
             if perceptions.is_empty() {
