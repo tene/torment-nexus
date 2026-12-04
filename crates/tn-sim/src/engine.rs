@@ -2248,6 +2248,7 @@ impl Engine {
         let (_, state) = self.store.head_state(self.branch).await?;
 
         // Everyone due decides at once, each from their own perspective.
+        let seen_state = &state;
         let turns = join_all(due.iter().map(|who| {
             let mind = self.minds[who].clone();
             let store = self.store.clone();
@@ -2258,11 +2259,19 @@ impl Engine {
             async move {
                 let p = store.perspective(branch, who.clone(), None).await?;
                 let up_to = p.up_to();
+                let been = p.places_been().await?;
+                let map = crate::describe::known_map(seen_state, &who, &been);
+                let mut scene = crate::describe::surroundings(seen_state, &who);
+                if !map.is_empty() {
+                    scene.push_str("\n\n");
+                    scene.push_str(&map);
+                }
                 let out = mind
                     .take_turn(TurnContext {
                         perspective: &p,
                         now,
                         last_seen,
+                        scene,
                     })
                     .await;
                 Ok::<_, SimError>((who, up_to, out))

@@ -86,6 +86,28 @@ impl Store {
         row.as_ref().map(call_from_row).transpose()
     }
 
+    /// Calls made for one branch, by role: (role, calls, failed calls, dollars).
+    pub async fn spend_by_role(&self, branch: &str) -> Result<Vec<(String, u64, u64, f64)>> {
+        let rows = sqlx::query(
+            "SELECT role, COUNT(*) AS n, SUM(error IS NOT NULL) AS failed, SUM(cost_usd) AS usd \
+             FROM llm_calls WHERE branch = ? GROUP BY role ORDER BY usd DESC, role",
+        )
+        .bind(branch)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                (
+                    r.get::<String, _>("role"),
+                    r.get::<i64, _>("n") as u64,
+                    r.get::<i64, _>("failed") as u64,
+                    r.get::<f64, _>("usd"),
+                )
+            })
+            .collect())
+    }
+
     /// Most recent calls first.
     pub async fn recent_calls(&self, limit: u32) -> Result<Vec<CallRecord>> {
         let rows =

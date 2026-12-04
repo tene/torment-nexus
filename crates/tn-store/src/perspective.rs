@@ -5,7 +5,7 @@
 //! and exposes no other query, so a mind cannot reach other characters' thoughts,
 //! goals or hidden truths without a deliberate change to this type.
 
-use sqlx::{QueryBuilder, Sqlite};
+use sqlx::{QueryBuilder, Row, Sqlite};
 use tn_core::{BranchId, Entity, EntityId, Event, Perception};
 
 use crate::{Result, Segment, Store, event_from_row, perception_from_row, push_lineage};
@@ -107,6 +107,24 @@ impl Perspective {
 
     pub async fn put_embeddings(&self, model: &str, items: &[(String, Vec<f32>)]) -> Result<()> {
         self.store.put_embeddings(model, items).await
+    }
+
+    /// Places the character has been: everywhere they did anything, oldest
+    /// first.
+    pub async fn places_been(&self) -> Result<Vec<EntityId>> {
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT location, MIN(seq) AS first FROM events WHERE location IS NOT NULL AND actor = ",
+        );
+        qb.push_bind(self.character.0.clone());
+        qb.push(" AND seq <= ").push_bind(self.up_to as i64);
+        qb.push(" AND ");
+        push_lineage(&mut qb, &self.segments, "");
+        qb.push(" GROUP BY location ORDER BY first");
+        let rows = qb.build().fetch_all(self.store.pool()).await?;
+        Ok(rows
+            .iter()
+            .map(|r| EntityId::from(r.get::<String, _>("location")))
+            .collect())
     }
 
     /// The character's own entity: name, sheet, goals, equipment.

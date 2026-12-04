@@ -94,6 +94,17 @@ enum Cmd {
         #[arg(long)]
         pause: bool,
     },
+    /// Report what looks wrong in a branch: characters repeating
+    /// themselves, failing or idle, and model calls (and failures) by role.
+    Health {
+        #[arg(long)]
+        world: String,
+        #[arg(long)]
+        branch: Option<String>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Pause or resume a branch.
     Pause {
         #[arg(long)]
@@ -320,6 +331,20 @@ async fn main() -> Result<()> {
                 store.set_paused(b.id, true).await?;
             }
             println!("Forked {} at #{at}: {}  {}", b.label, new.id, new.label);
+            Ok(())
+        }
+        Cmd::Health {
+            world,
+            branch,
+            json,
+        } => {
+            let (_, b) = show::find_branch(&store, &world, branch.as_deref()).await?;
+            let h = tn_sim::health::report(&store, b.id).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&h)?);
+            } else {
+                print!("{}", h.render());
+            }
             Ok(())
         }
         Cmd::Pause {

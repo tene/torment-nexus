@@ -35,6 +35,10 @@ pub struct TurnContext<'a> {
     pub now: WorldTime,
     /// The last seq this mind had already seen, so it can ask for what is new.
     pub last_seen: u64,
+    /// What the character can see where they are now, and their map of the
+    /// places they've been (see `describe::surroundings` and `known_map`).
+    /// Empty to leave it out.
+    pub scene: String,
 }
 
 /// One section of building a character before they enter the world (design
@@ -224,6 +228,13 @@ pub fn mind_tools(private: bool) -> Vec<ToolDef> {
             "Think privately. Nobody else perceives this. Does not take any time or end your turn.",
             json!({"thought": s("Your private thought.")}),
             &["thought"],
+        ));
+        out.push(tool(
+            "plan",
+            "Write down your current plan: what you are trying to do and your next few steps. It stays in front of you \
+             every turn until you change it, so update it when things change or a step is done. Does not end your turn.",
+            json!({"plan": s("The plan, in a few short lines.")}),
+            &["plan"],
         ));
         out.push(tool(
             "note_write",
@@ -462,6 +473,9 @@ pub fn part_of_day(t: WorldTime) -> &'static str {
 }
 
 /// A mind driven by a model through the gateway.
+/// The title of the note that holds a character's current plan.
+pub const PLAN: &str = "Plan";
+
 pub struct LlmMind {
     gateway: Arc<Gateway>,
     ctx: CallContext,
@@ -514,7 +528,7 @@ impl LlmMind {
              Actions take time; others act meanwhile. Things you attempt may fail. \
              Lines in [brackets] marked as from outside the story are not your character's own thoughts; you may ignore them.\n\
              When you think, think as {name}: first person, brief, about what {name} wants and will do next. You are not the author: \
-             don't narrate the scene or decide what other people do. What you have already seen is in your memory; don't look at the same thing again unless something has changed.",
+             don't narrate the scene or decide what other people do. Where you are now is shown every turn, so there is no need to look around just to see it; look closely at something for detail. Don't look at the same thing again unless something has changed.",
             name = me.name,
             id = me.id,
             desc = field("description"),
@@ -523,11 +537,23 @@ impl LlmMind {
             rules = self.config.rules.trim(),
             tone = self.config.tone.trim(),
             private = if self.config.private_tools {
-                "You may first think or use your notes privately; those don't take a turn. "
+                "You may first think, update your plan or use your notes privately; those don't take a turn. "
             } else {
                 ""
             },
         ))
+    }
+
+    /// The plan the character last wrote down, if any.
+    async fn current_plan(&self, p: &Perspective) -> Result<Option<String>, SimError> {
+        Ok(p.private_events(0)
+            .await?
+            .into_iter()
+            .rev()
+            .find_map(|e| match e.kind {
+                EventKind::Note { title, body } if title == PLAN => Some(body),
+                _ => None,
+            }))
     }
 
     async fn search_notes(&self, p: &Perspective, query: &str) -> Result<String, SimError> {
@@ -804,9 +830,27 @@ impl Mind for LlmMind {
             .as_ref()
             .map(|(d, n)| crate::loops::reminder(d, *n))
             .unwrap_or_default();
+        let plan = if self.config.private_tools {
+            match self.current_plan(p).await? {
+                Some(plan) => format!(
+                    "\n\nYour plan (change it with the plan tool when it no longer fits):\n{plan}"
+                ),
+                None => {
+                    "\n\nYou have no plan written down; the plan tool keeps one in front of you."
+                        .to_owned()
+                }
+            }
+        } else {
+            String::new()
+        };
         let mut refused = false;
+        let scene = if turn.scene.trim().is_empty() {
+            String::new()
+        } else {
+            format!("\n\nWhere you are now:\n{}", turn.scene.trim())
+        };
         let user = format!(
-            "What you remember, oldest first:\n{}\n\nYou are carrying: {}.{channels}{progress}{reminder}\n\nIt is now {} ({}). What do you do next?",
+            "What you remember, oldest first:\n{}{scene}\n\nYou are carrying: {}.{channels}{progress}{plan}{reminder}\n\nIt is now {} ({}). What do you do next?",
             if transcript.is_empty() {
                 "(nothing yet)".into()
             } else {
@@ -880,6 +924,19 @@ impl Mind for LlmMind {
                         }
                         Ok("Noted.".to_owned())
                     }
+                    "plan" if self.config.private_tools => match arg(&input, "plan") {
+                        Some(t) => {
+                            records.push((
+                                EventKind::Note {
+                                    title: PLAN.to_owned(),
+                                    body: t.to_owned(),
+                                },
+                                call,
+                            ));
+                            Ok("Plan saved. Now choose this turn's action.".to_owned())
+                        }
+                        None => Err("plan needs \"plan\"".to_owned()),
+                    },
                     "note_write" if self.config.private_tools => {
                         let title = arg(&input, "title").unwrap_or("untitled").to_owned();
                         let body = arg(&input, "body").unwrap_or("").to_owned();
@@ -1103,6 +1160,7 @@ mod tests {
                 perspective: &p,
                 now: WorldTime(2),
                 last_seen: 0,
+                scene: String::new(),
             })
             .await
             .unwrap();
@@ -1112,6 +1170,7 @@ mod tests {
                 perspective: &p,
                 now: WorldTime(3),
                 last_seen: p.up_to(),
+                scene: String::new(),
             })
             .await
             .unwrap();
