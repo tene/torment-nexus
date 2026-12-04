@@ -11,6 +11,7 @@ pub mod dice;
 pub mod director;
 pub mod engine;
 pub mod factions;
+pub mod loops;
 pub mod memory;
 pub mod mind;
 pub mod perceive;

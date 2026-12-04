@@ -61,6 +61,24 @@ impl Perspective {
         rows.iter().map(perception_from_row).collect()
     }
 
+    /// How many things this character perceived after `after_seq` that someone
+    /// or something else did (not the results of their own actions).
+    pub async fn others_perceived(&self, after_seq: u64) -> Result<u64> {
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT COUNT(*) FROM perceptions p JOIN events e ON e.id = p.event WHERE p.observer = ",
+        );
+        qb.push_bind(self.character.0.clone());
+        qb.push(" AND (e.actor IS NULL OR e.actor != ")
+            .push_bind(self.character.0.clone())
+            .push(")");
+        qb.push(" AND p.seq > ").push_bind(after_seq as i64);
+        qb.push(" AND p.seq <= ").push_bind(self.up_to as i64);
+        qb.push(" AND ");
+        push_lineage(&mut qb, &self.segments, "p.");
+        let n: i64 = qb.build_query_scalar().fetch_one(self.store.pool()).await?;
+        Ok(n as u64)
+    }
+
     /// Events addressed to this character directly: its own thoughts, notes and
     /// intents (`Private`), and messages naming it (`Targeted`), oldest first.
     pub async fn private_events(&self, after_seq: u64) -> Result<Vec<Event>> {
