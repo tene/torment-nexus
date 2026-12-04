@@ -161,6 +161,41 @@ pub fn target(
     Some((spot, None))
 }
 
+/// The spots a place lists, not counting ones only someone stands at.
+pub fn listed(state: &WorldState, loc: &EntityId) -> Vec<String> {
+    state
+        .get(loc)
+        .and_then(|l| l.props.get(SPOTS))
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether a place already lists `spot`.
+pub fn is_listed(state: &WorldState, loc: &EntityId, spot: &str) -> bool {
+    listed(state, loc).iter().any(|s| same(s, spot))
+}
+
+/// The op that adds `spot` to a place's list, so it stays once everyone
+/// leaves it; None if it is listed already.
+pub fn remember(state: &WorldState, loc: &EntityId, spot: &str) -> Option<StateOp> {
+    let mut all = listed(state, loc);
+    if all.iter().any(|s| same(s, spot)) {
+        return None;
+    }
+    all.push(spot.to_owned());
+    Some(StateOp::SetProp {
+        entity: loc.clone(),
+        key: SPOTS.into(),
+        value: json!(all),
+    })
+}
+
 /// Ops that put `who` at `spot`, or nowhere in particular for None.
 pub fn put(who: &EntityId, spot: Option<&str>) -> StateOp {
     StateOp::SetProp {

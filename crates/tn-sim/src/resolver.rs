@@ -330,8 +330,18 @@ fn fast_path_with(
             {
                 return fail(format!("You are already {spot}."));
             }
+            // A spot nobody named yet: the referee says whether it is there in
+            // a strict world; otherwise it is, and the place remembers it.
+            let new = also.is_none() && !positions::is_listed(state, &loc, &spot);
+            let named_here = positions::spots_at(state, &loc).contains(&spot);
+            if new && !named_here && improvise == Improvise::Strict {
+                return Fast::NeedsRuling;
+            }
             // Moving about gives a hidden mover away.
             let mut ops = visibility::end_hiding(state, actor);
+            if new && let Some(op) = positions::remember(state, &loc, &spot) {
+                ops.push(op);
+            }
             ops.push(positions::put(actor, Some(&spot)));
             if let Some(other) = &also {
                 ops.push(positions::put(other, Some(&spot)));
@@ -1573,6 +1583,10 @@ impl Resolver {
                 "{who} tries to pick up \"{item}\" (not a listed thing: if it would plausibly be here, create it in their hands; otherwise it isn't here)"
             ),
             Intent::Take { item } => format!("{who} tries to pick up {item}"),
+            Intent::Approach { to } if for_referee => format!(
+                "{who} tries to move within the place to \"{to}\" (not a listed spot: if it is really here, set_prop spot on them to it, phrased like \"by the window\", and add it to the place's spots list; otherwise it isn't here)"
+            ),
+            Intent::Approach { to } => format!("{who} moves over to {to}"),
             other => format!("{who}: {other:?}"),
         }
     }
@@ -2380,6 +2394,55 @@ mod tests {
             fast_path_with(&mut s, &"mara".into(), &take, Improvise::Strict),
             Fast::Done(..)
         ));
+    }
+
+    #[test]
+    fn new_spots_are_remembered_or_ruled_on() {
+        let mut s = world();
+        s.apply_all(&[StateOp::SetProp {
+            entity: "square".into(),
+            key: "spots".into(),
+            value: json!(["by the well"]),
+        }])
+        .unwrap();
+        let go = |to: &str| Intent::Approach { to: to.into() };
+        // A strict world asks the referee whether an unnamed spot is there.
+        assert!(matches!(
+            fast_path_with(
+                &mut s.clone(),
+                &"mara".into(),
+                &go("the fountain"),
+                Improvise::Strict
+            ),
+            Fast::NeedsRuling
+        ));
+        assert!(matches!(
+            fast_path_with(
+                &mut s.clone(),
+                &"mara".into(),
+                &go("the well"),
+                Improvise::Strict
+            ),
+            Fast::Done(..)
+        ));
+        // Otherwise it is there, and the place remembers it after Mara leaves.
+        // (The fast path applies its changes to the state it is given.)
+        assert!(matches!(
+            fast_path_with(
+                &mut s,
+                &"mara".into(),
+                &go("the fountain"),
+                Improvise::Mundane
+            ),
+            Fast::Done(..)
+        ));
+        assert_eq!(
+            positions::listed(&s, &"square".into()),
+            ["by the well", "by the fountain"]
+        );
+        s.apply_all(&[positions::put(&"mara".into(), None)])
+            .unwrap();
+        assert!(positions::spots_at(&s, &"square".into()).contains(&"by the fountain".to_owned()));
     }
 
     #[test]
