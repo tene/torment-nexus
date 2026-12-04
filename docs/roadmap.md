@@ -207,6 +207,9 @@ Chosen 2026-12-04, in this order:
 - Done: summoning (`[world] summons`): the referee can call people into
   being for a character whose power or access allows it; they get minds,
   may serve the summoner, and can fade after a time or on leaving a place.
+- Done: speaking to the world. Places, things or the whole world can listen
+  (`listens`), and speech they hear or speech `to = "world"` goes to the
+  referee, so voice commands work.
 - Interruptible long actions: a long action or journey cut short when
   something happens.
 - Offscreen routines: cheap daily schedules for people nobody is watching

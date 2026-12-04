@@ -261,7 +261,7 @@ pub fn mind_tools(private: bool) -> Vec<ToolDef> {
         json!({"who": s("Their id, handle or name."), "score": {"type": "integer", "minimum": -3, "maximum": 3}, "why": s("A few words on why.")}),
         &["who", "score", "why"],
     ));
-    out.push(tool("say", "Speak aloud. Everyone present hears normal speech; a whisper reaches only the person you whisper to (others see you whisper); a shout carries to nearby places. Also use this for questions to people here.", json!({"text": s("Only the words spoken: no quotation marks, no stage directions or descriptions of how you say it."), "to": s("Who you address, by id or name. Optional."), "volume": {"type": "string", "enum": ["whisper", "normal", "shout"]}}), &["text"]));
+    out.push(tool("say", "Speak aloud. Everyone present hears normal speech; a whisper reaches only the person you whisper to (others see you whisper); a shout carries to nearby places. Also use this for questions to people here, and for spoken commands to anything that answers to voice (a ship's computer, a password door, a spirit): it hears them, and the world decides whether it responds. Doing anything by hand is act.", json!({"text": s("Only the words spoken: no quotation marks, no stage directions or descriptions of how you say it."), "to": s("Who or what you address, by id or name; \"world\" speaks to the world itself (the computer, the gods, whatever might be listening). Optional."), "volume": {"type": "string", "enum": ["whisper", "normal", "shout"]}}), &["text"]));
     out.push(tool(
         "look",
         "Look around, or closely at one thing or person.",
