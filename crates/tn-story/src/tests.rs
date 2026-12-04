@@ -180,6 +180,15 @@ async fn renders_scenes_privately_caches_and_reuses_across_forks() {
             !text.contains("WREN_SECRET") && !text.contains("HIDDEN"),
             "narrator sees only Mara's perspective"
         );
+        assert!(
+            text.contains("Who's who")
+                && text.contains("Mara Venn (the viewpoint character): A wiry woman"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Tobin Hale"),
+            "only people in the scene: {text}"
+        );
     }
 
     // Cached: no new call.

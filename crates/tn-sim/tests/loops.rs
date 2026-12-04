@@ -141,6 +141,7 @@ impl Rig {
                 perspective: &p,
                 now: WorldTime(1000),
                 last_seen,
+                scene: String::new(),
             })
             .await
             .unwrap()

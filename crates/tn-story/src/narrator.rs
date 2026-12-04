@@ -216,14 +216,38 @@ impl Narrator {
             .enumerate()
             .map(|(i, it)| format!("[{}] {} {}", i + 1, it.time, it.line()))
             .collect();
+        // Who's who, for people named in this scene: keeps names, sexes and
+        // looks straight. Only how they look; nothing the character doesn't know.
+        let all_items = items.join("\n");
+        let cast: Vec<String> = state
+            .entities
+            .values()
+            .filter(|c| c.kind == tn_core::EntityKind::Character)
+            .filter(|c| c.id == me.id || all_items.contains(&c.name))
+            .map(|c| {
+                let looks = c
+                    .prop_str("looks")
+                    .or_else(|| c.prop_str("description"))
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if c.id == me.id {
+                    format!("- {} (the viewpoint character): {looks}", c.name)
+                } else {
+                    format!("- {}: {looks}", c.name)
+                }
+            })
+            .collect();
         let user = format!(
-            "Previous prose (for continuity; do not repeat it):\n{}\n\nThis scene, at {place}:\n{}",
+            "Previous prose (for continuity; do not repeat it):\n{}\n\nWho's who (use these for names, pronouns and looks; don't introduce anyone else):\n{}\n\nThis scene, at {place}:\n{}",
             if previous.trim().is_empty() {
                 "(this is the beginning)"
             } else {
                 previous.trim()
             },
-            items.join("\n")
+            cast.join("\n"),
+            all_items
         );
         let req = CompletionRequest::new()
             .system_cached(Self::system_prompt(style, profile, me))

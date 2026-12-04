@@ -236,6 +236,97 @@ pub(crate) fn exit_label(state: &WorldState, exit: &Entity) -> String {
     format!("{}{dir}{dest} [{}]", exit.name, exit.id)
 }
 
+/// Where a character is right now, as they'd see it: the place, the people,
+/// things and ways out, or the way they are on.
+pub fn surroundings(state: &WorldState, who: &EntityId) -> String {
+    let on_way = state
+        .get(who)
+        .and_then(|e| e.container.as_ref())
+        .and_then(|c| state.get(c))
+        .filter(|c| c.kind == EntityKind::Exit);
+    match on_way {
+        Some(exit) => {
+            let toward = match &exit.target {
+                Some(ExitTarget::Location { id }) => name_of(state, id),
+                _ => "somewhere unexplored".into(),
+            };
+            format!("You are on your way by {} toward {toward}.", exit.name)
+        }
+        None => look_around(state, who),
+    }
+}
+
+/// A character's map: the places they have been and the ways out of each
+/// that they know of, nearest to where they are first. Empty if they have
+/// been nowhere else.
+pub fn known_map(state: &WorldState, who: &EntityId, been: &[EntityId]) -> String {
+    const MAX: usize = 20;
+    let here = state.location_of(who).cloned();
+    let been: Vec<&Entity> = been
+        .iter()
+        .filter_map(|id| state.get(id))
+        .filter(|e| e.kind == EntityKind::Location)
+        .collect();
+    let is_been = |id: &EntityId| been.iter().any(|b| &b.id == id);
+    // Nearest first: breadth-first over ways between places they've been.
+    let mut order: Vec<EntityId> = Vec::new();
+    let mut queue: std::collections::VecDeque<EntityId> = here.clone().into_iter().collect();
+    while let Some(at) = queue.pop_front() {
+        if order.contains(&at) {
+            continue;
+        }
+        order.push(at.clone());
+        for e in visible_exits(state, &at, who) {
+            if let Some(ExitTarget::Location { id }) = &e.target
+                && is_been(id)
+                && !order.contains(id)
+            {
+                queue.push_back(id.clone());
+            }
+        }
+    }
+    for b in &been {
+        if !order.contains(&b.id) {
+            order.push(b.id.clone());
+        }
+    }
+    let lines: Vec<String> = order
+        .iter()
+        .filter(|id| Some(*id) != here.as_ref() && is_been(id))
+        .take(MAX)
+        .filter_map(|id| state.get(id))
+        .map(|place| {
+            let ways: Vec<String> = visible_exits(state, &place.id, who)
+                .into_iter()
+                .map(|e| {
+                    let dir = e
+                        .prop_str("direction")
+                        .map(|d| format!(" ({d})"))
+                        .unwrap_or_default();
+                    let to = match &e.target {
+                        Some(ExitTarget::Location { id }) => format!(" to {}", name_of(state, id)),
+                        Some(ExitTarget::Stub { .. }) => ", unexplored".into(),
+                        None => String::new(),
+                    };
+                    format!("{}{dir}{to}", e.name)
+                })
+                .collect();
+            if ways.is_empty() {
+                format!("{} [{}]", place.name, place.id)
+            } else {
+                format!("{} [{}]: {}", place.name, place.id, ways.join("; "))
+            }
+        })
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "Places you have been, nearest first, with their ways out:\n- {}",
+        lines.join("\n- ")
+    )
+}
+
 /// What a character sees on looking around. Ids are in brackets so a mind can
 /// refer to things exactly.
 pub fn look_around(state: &WorldState, observer: &EntityId) -> String {
@@ -247,16 +338,18 @@ pub fn look_around(state: &WorldState, observer: &EntityId) -> String {
         .into_iter()
         .filter(|c| &c.id != observer && crate::visibility::sees(state, observer, &c.id))
         .map(|c| {
-            format!(
-                "{}{}: {}",
-                recognize::label(state, observer, c),
-                if crate::timetravel::is_dead(c) {
-                    " (dead)"
-                } else {
-                    ""
-                },
-                description(c)
-            )
+            let dead = if crate::timetravel::is_dead(c) {
+                " (dead)"
+            } else {
+                ""
+            };
+            let label = recognize::label(state, observer, c);
+            // A stranger's label is already how they look.
+            if recognize::knows(state, observer, &c.id) {
+                format!("{label}{dead}: {}", description(c))
+            } else {
+                format!("{label}{dead}")
+            }
         })
         .collect();
     if !people.is_empty() {
@@ -415,6 +508,58 @@ mod tests {
         assert_eq!(
             crate::visibility::revealed_to(&door(&s)),
             ids(&["mara", "wren"])
+        );
+    }
+
+    #[test]
+    fn surroundings_and_the_map_of_places_been() {
+        let mut s = world();
+        let mara = EntityId::from("mara");
+        let mv = |s: &mut WorldState, to: &str| {
+            s.apply(&StateOp::MoveTo {
+                entity: "mara".into(),
+                container: to.into(),
+            })
+            .unwrap()
+        };
+        mv(&mut s, "tavern");
+        s.apply(&StateOp::SetProp {
+            entity: "tunnel".into(),
+            key: "hidden".into(),
+            value: serde_json::json!(true),
+        })
+        .unwrap();
+        let here = surroundings(&s, &mara);
+        assert!(here.starts_with("The Crooked Lantern [tavern]"), "{here}");
+        let been: Vec<EntityId> = ["square", "tavern", "cellar", "nowhere"]
+            .into_iter()
+            .map(EntityId::from)
+            .collect();
+        let map = known_map(&s, &mara, &been);
+        let lines: Vec<&str> = map.lines().collect();
+        // Where she is isn't repeated; the others are, nearest first.
+        assert_eq!(lines.len(), 3, "{map}");
+        assert!(lines[1].starts_with("- Village Square [square]: "), "{map}");
+        assert!(
+            lines[1].contains("the path up to the shrine (north) to Hillside Shrine"),
+            "{map}"
+        );
+        assert!(
+            lines[2].starts_with(
+                "- Tavern Cellar [cellar]: the cellar ladder (up) to The Crooked Lantern"
+            ),
+            "{map}"
+        );
+        assert!(
+            !map.contains("old tunnel"),
+            "hidden ways stay off the map: {map}"
+        );
+        assert_eq!(known_map(&s, &mara, &["tavern".into()]), "");
+        // On the way somewhere.
+        mv(&mut s, "trapdoor");
+        assert_eq!(
+            surroundings(&s, &mara),
+            "You are on your way by the trapdoor behind the bar toward Tavern Cellar."
         );
     }
 

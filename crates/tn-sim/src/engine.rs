@@ -255,6 +255,26 @@ pub struct Engine {
     branch_tx: tokio::sync::watch::Sender<BranchId>,
 }
 
+/// On a location: what the referee set to happen there later.
+pub const SCHEDULED: &str = "scheduled";
+
+/// Something set to happen at a place.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Scheduled {
+    pub at: WorldTime,
+    pub text: String,
+}
+
+/// What is set to happen at `place`, soonest first.
+pub fn scheduled(place: &tn_core::Entity) -> Vec<Scheduled> {
+    place
+        .props
+        .get(SCHEDULED)
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+
 /// How the director's notes are marked in the log.
 const DIRECTOR_NOTES: &str = "Director's notes: ";
 
@@ -2211,6 +2231,15 @@ impl Engine {
             }
             return Err(e);
         }
+        // Something the referee set to happen comes first if it is due first.
+        if let Some(s) = Self::next_scheduled(&state)
+            && self.busy.values().min().is_none_or(|t| s <= *t)
+            && self.config.until.is_none_or(|u| s <= u)
+        {
+            self.now = self.now.max(s);
+            self.fire_scheduled().await?;
+            return Ok(None);
+        }
         let Some(t) = self.busy.values().min().copied() else {
             return Ok(Some(if awaiting {
                 StopReason::AwaitingChoices
@@ -2248,6 +2277,7 @@ impl Engine {
         let (_, state) = self.store.head_state(self.branch).await?;
 
         // Everyone due decides at once, each from their own perspective.
+        let seen_state = &state;
         let turns = join_all(due.iter().map(|who| {
             let mind = self.minds[who].clone();
             let store = self.store.clone();
@@ -2258,11 +2288,19 @@ impl Engine {
             async move {
                 let p = store.perspective(branch, who.clone(), None).await?;
                 let up_to = p.up_to();
+                let been = p.places_been().await?;
+                let map = crate::describe::known_map(seen_state, &who, &been);
+                let mut scene = crate::describe::surroundings(seen_state, &who);
+                if !map.is_empty() {
+                    scene.push_str("\n\n");
+                    scene.push_str(&map);
+                }
                 let out = mind
                     .take_turn(TurnContext {
                         perspective: &p,
                         now,
                         last_seen,
+                        scene,
                     })
                     .await;
                 Ok::<_, SimError>((who, up_to, out))
@@ -3148,6 +3186,105 @@ impl Engine {
                 vec![],
             )
             .await?;
+        }
+        for (place, after, text, call) in res.later {
+            let (_, state) = self.store.head_state(self.branch).await?;
+            let Some(p) = state.get(&place) else { continue };
+            let mut list = scheduled(p);
+            list.push(Scheduled {
+                at: self.now + after,
+                text,
+            });
+            list.sort_by_key(|s| s.at);
+            self.write(
+                EventDraft::new(
+                    self.now,
+                    EventKind::StateChange(vec![tn_core::StateOp::SetProp {
+                        entity: place.clone(),
+                        key: SCHEDULED.into(),
+                        value: serde_json::json!(list),
+                    }]),
+                    Visibility::Referee,
+                )
+                .at(place)
+                .source(Source::Resolver { call }),
+                vec![],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// When the next thing the referee set to happen later is due.
+    fn next_scheduled(state: &WorldState) -> Option<WorldTime> {
+        state
+            .entities
+            .values()
+            .filter(|e| e.kind == EntityKind::Location)
+            .flat_map(scheduled)
+            .map(|s| s.at)
+            .min()
+    }
+
+    /// Make happen everything set for now or earlier: told to whoever is
+    /// there, waking them.
+    async fn fire_scheduled(&mut self) -> Result<(), SimError> {
+        let (_, state) = self.store.head_state(self.branch).await?;
+        for place in state
+            .entities
+            .values()
+            .filter(|e| e.kind == EntityKind::Location)
+        {
+            let (due, rest): (Vec<Scheduled>, Vec<Scheduled>) =
+                scheduled(place).into_iter().partition(|s| s.at <= self.now);
+            if due.is_empty() {
+                continue;
+            }
+            self.write(
+                EventDraft::new(
+                    self.now,
+                    EventKind::StateChange(vec![tn_core::StateOp::SetProp {
+                        entity: place.id.clone(),
+                        key: SCHEDULED.into(),
+                        value: if rest.is_empty() {
+                            serde_json::Value::Null
+                        } else {
+                            serde_json::json!(rest)
+                        },
+                    }]),
+                    Visibility::System,
+                )
+                .at(place.id.clone())
+                .source(Source::Resolver { call: None }),
+                vec![],
+            )
+            .await?;
+            for s in due {
+                let perceptions: Vec<PerceptionDraft> = state
+                    .contents(&place.id)
+                    .filter(|e| e.kind == EntityKind::Character)
+                    .map(|c| {
+                        PerceptionDraft::full(c.id.clone(), tn_core::Sense::Sight, s.text.clone())
+                    })
+                    .collect();
+                self.wake(&perceptions, &[], &state);
+                self.write(
+                    EventDraft::new(
+                        self.now,
+                        EventKind::Outcome {
+                            summary: s.text.clone(),
+                            public_text: s.text.clone(),
+                            hidden_truth: None,
+                            duration: None,
+                        },
+                        Visibility::Perceivable,
+                    )
+                    .at(place.id.clone())
+                    .source(Source::Resolver { call: None }),
+                    perceptions,
+                )
+                .await?;
+            }
         }
         Ok(())
     }
