@@ -777,6 +777,15 @@ impl Worldbuilder {
                     here.join(", ")
                 ));
             }
+            let spots = crate::positions::listed(state, id);
+            bundle.push_str(&format!(
+                "Its named spots until now: {}\n",
+                if spots.is_empty() {
+                    "none".to_owned()
+                } else {
+                    spots.join("; ")
+                }
+            ));
         }
         if !recent.is_empty() {
             bundle.push_str(&format!(
@@ -789,6 +798,11 @@ impl Worldbuilder {
             json!({"type": "string", "description": "How they look at a glance now, a short phrase with an article such as \"a soot-streaked woman with a bandaged arm\". Never their name."})
         } else {
             json!({"type": "string", "description": "Leave out."})
+        };
+        let spots = if e.kind == EntityKind::Location {
+            json!({"type": "array", "items": {"type": "string"}, "description": "Only if the change reshaped the place: its named spots now, each like \"by the stove\" or \"at the control arch\", keeping those that still exist. Leave out if they still fit."})
+        } else {
+            json!({"type": "array", "items": {"type": "string"}, "description": "Leave out."})
         };
         let mut req = CompletionRequest::new()
             .system_cached(format!(
@@ -809,7 +823,9 @@ impl Worldbuilder {
                     "type": "object",
                     "properties": {
                         "description": {"type": "string", "description": "What anyone there now sees."},
-                        "looks": looks
+                        "looks": looks,
+                        "name": {"type": "string", "description": format!("Only if the change gave the {what} a new name: the name. Otherwise leave out.")},
+                        "spots": spots
                     },
                     "required": ["description"]
                 }),
@@ -825,6 +841,19 @@ impl Worldbuilder {
                         .looks
                         .map(|l| l.trim().to_owned())
                         .filter(|l| !l.is_empty() && e.kind == EntityKind::Character);
+                    r.name = r
+                        .name
+                        .map(|n| n.trim().to_owned())
+                        .filter(|n| !n.is_empty() && *n != e.name);
+                    r.spots = r
+                        .spots
+                        .map(|s| {
+                            s.into_iter()
+                                .map(|x| x.trim().to_owned())
+                                .filter(|x| !x.is_empty())
+                                .collect::<Vec<_>>()
+                        })
+                        .filter(|s| !s.is_empty() && e.kind == EntityKind::Location);
                     r.call = Some(LlmCallId(out.id));
                     return Ok(Ok(r));
                 }
@@ -843,6 +872,12 @@ pub struct Revised {
     pub description: String,
     #[serde(default)]
     pub looks: Option<String>,
+    /// A new name, if the change renamed it.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// For a place: its named spots now, if they changed.
+    #[serde(default)]
+    pub spots: Option<Vec<String>>,
     #[serde(skip)]
     pub call: Option<LlmCallId>,
 }

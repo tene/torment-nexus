@@ -3991,6 +3991,27 @@ impl Engine {
                 value: serde_json::json!(l),
             });
         }
+        if let Some(n) = revised.name {
+            ops.push(tn_core::StateOp::Rename {
+                entity: who.clone(),
+                name: n,
+            });
+        }
+        if let Some(spots) = revised.spots {
+            // Whoever stood at a spot that's gone is now just somewhere here.
+            for e in state.contents(who) {
+                if let Some(s) = crate::positions::spot_of(e)
+                    && !spots.iter().any(|x| crate::positions::same_spot(x, s))
+                {
+                    ops.push(crate::positions::put(&e.id, None));
+                }
+            }
+            ops.push(tn_core::StateOp::SetProp {
+                entity: who.clone(),
+                key: crate::positions::SPOTS.into(),
+                value: serde_json::json!(spots),
+            });
+        }
         self.write(
             EventDraft::new(self.now, EventKind::StateChange(ops), Visibility::System)
                 .at(place)

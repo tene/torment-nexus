@@ -102,6 +102,11 @@ fn same(a: &str, b: &str) -> bool {
     core(a) == core(b)
 }
 
+/// Whether two spot names mean the same spot ("at the bar", "the bar").
+pub fn same_spot(a: &str, b: &str) -> bool {
+    same(a, b)
+}
+
 /// Where `actor` wants to go within their place: a named spot (matched
 /// loosely), the spot of someone or something there, or a new spot by them.
 /// Returns the spot, and anyone or anything that must be given that spot too
