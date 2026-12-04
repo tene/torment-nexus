@@ -1119,15 +1119,19 @@ impl WorldFile {
                 return bad("a judged watcher's effect is reward or end_scenario".into());
             }
             if w.effect() == "reward" {
-                // The earner: who, or a character the conditions are about.
+                // The earner: who, or a character the conditions are about,
+                // or one something must be within.
                 let earner = w.who.clone().or_else(|| {
                     w.when
                         .iter()
-                        .map(|c| c.entity.clone())
+                        .flat_map(|c| std::iter::once(c.entity.clone()).chain(c.within.clone()))
                         .find(|e| character(e))
                 });
                 if earner.is_none() {
-                    return bad("a reward needs who, or a condition about a character".into());
+                    return bad(
+                        "a reward needs who, or a condition about a character or something within one"
+                            .into(),
+                    );
                 }
                 if w.who.as_deref() == Some("any") && w.judge.is_none() {
                     return bad("who = \"any\" needs a judge question".into());

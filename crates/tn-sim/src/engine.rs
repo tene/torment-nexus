@@ -563,11 +563,16 @@ impl Engine {
             .filter(|w| watcher_holds(w, &state))
             .filter_map(|w| {
                 let who = w.who.clone().or_else(|| {
-                    w.when.iter().map(|c| c.entity.clone()).find(|e| {
-                        state
-                            .get(&e.as_str().into())
-                            .is_some_and(|x| x.kind == EntityKind::Character)
-                    })
+                    // A character the conditions are about, or one holding
+                    // what they are about.
+                    w.when
+                        .iter()
+                        .flat_map(|c| std::iter::once(c.entity.clone()).chain(c.within.clone()))
+                        .find(|e| {
+                            state
+                                .get(&e.as_str().into())
+                                .is_some_and(|x| x.kind == EntityKind::Character)
+                        })
                 })?;
                 let who = EntityId::from(who.as_str());
                 (!crate::watchers::has_earned(&state, &who, &w.id)).then(|| (who, w.id.clone()))
