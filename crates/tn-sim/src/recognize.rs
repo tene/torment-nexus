@@ -277,6 +277,18 @@ pub fn for_observer(state: &WorldState, observer: &EntityId, text: &str) -> Stri
         .filter(|e| e.kind == EntityKind::Character && knows(state, observer, &e.id))
         .flat_map(|e| name_words(&e.name))
         .collect();
+    // A word shared by several people's names (a family name) says nothing
+    // about which of them is meant, so only their full names are rewritten.
+    let mut word_count: std::collections::BTreeMap<&str, usize> = Default::default();
+    for e in state
+        .entities
+        .values()
+        .filter(|e| e.kind == EntityKind::Character)
+    {
+        for w in name_words(&e.name) {
+            *word_count.entry(w).or_default() += 1;
+        }
+    }
     let mut out = text.to_owned();
     for s in strangers {
         out = out.replace(&format!("[{}]", s.id), &format!("[{}]", alias(s)));
@@ -290,7 +302,7 @@ pub fn for_observer(state: &WorldState, observer: &EntityId, text: &str) -> Stri
         patterns.extend(
             name_words(&s.name)
                 .into_iter()
-                .filter(|w| !known_words.contains(w)),
+                .filter(|w| !known_words.contains(w) && word_count.get(w) == Some(&1)),
         );
         let mut first = !out.contains(&look) && !out.contains(&capitalize(&look));
         for p in patterns {

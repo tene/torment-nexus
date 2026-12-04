@@ -278,6 +278,17 @@ fn fast_path_with(
                 .collect();
             saw.push(actor.clone());
             ops.extend(crate::describe::reveal_exit(&e, &saw));
+            // Leaving stops any watching at a way out.
+            if state
+                .get(actor)
+                .is_some_and(|a| a.props.contains_key(perceive::WATCHING))
+            {
+                ops.push(StateOp::SetProp {
+                    entity: actor.clone(),
+                    key: perceive::WATCHING.into(),
+                    value: Value::Null,
+                });
+            }
             ops.push(StateOp::MoveTo {
                 entity: actor.clone(),
                 container: id.clone(),
@@ -654,7 +665,7 @@ fn resolve_tool() -> ToolDef {
                             "duration_seconds": {"type": "integer", "description": "How long the action takes in the world."},
                             "state_changes": {
                                 "type": "array",
-                                "description": "Changes to world state this outcome causes. Use only ids that exist. Ops: {\"op\":\"move_to\",\"entity\":id,\"container\":id} | {\"op\":\"set_prop\",\"entity\":id,\"key\":k,\"value\":v} (value null removes) | {\"op\":\"create\",\"id\":new_id,\"kind\":\"item\",\"name\":n,\"container\":id,\"props\":{\"description\":d}} | {\"op\":\"destroy\",\"entity\":id} | {\"op\":\"rename\",\"entity\":id,\"name\":n} | {\"op\":\"open_way\",\"name\":n,\"to\":existing_place_id,\"back_name\":n,\"direction\":d,\"description\":d} (a new way out of this place into one that exists, with a way back unless \"one_way\":true) | {\"op\":\"open_way\",\"name\":n,\"hint\":what_lies_beyond,\"description\":d} (a way to somewhere new, made when someone first goes through). open_way also takes from (default here), hidden, travel_secs.",
+                                "description": "Changes to world state this outcome causes. Use only ids that exist. Ops: {\"op\":\"move_to\",\"entity\":id,\"container\":id} | {\"op\":\"set_prop\",\"entity\":id,\"key\":k,\"value\":v} (value null removes) | {\"op\":\"create\",\"id\":new_id,\"kind\":\"item\",\"name\":n,\"container\":id,\"props\":{\"description\":d}} | {\"op\":\"destroy\",\"entity\":id} | {\"op\":\"rename\",\"entity\":id,\"name\":n} | {\"op\":\"open_way\",\"name\":n,\"to\":existing_place_id,\"back_name\":n,\"direction\":d,\"description\":d} (a new way out of this place into one that exists, with a way back unless \"one_way\":true) | {\"op\":\"open_way\",\"name\":n,\"hint\":what_lies_beyond,\"description\":d} (a way to somewhere new, made when someone first goes through). open_way also takes from (default here), hidden, travel_secs, through.",
                                 "items": {"type": "object"}
                             },
                             "observers": {"type": "object", "description": "Optional per-observer text, keyed by character id, overriding public_text. Empty string means that observer notices nothing.", "additionalProperties": {"type": "string"}},
@@ -1064,6 +1075,7 @@ fn open_way(
         .unwrap_or(if to.is_some() { 10 } else { 60 })
         .clamp(1, 6 * 3600);
     let hidden = o.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+    let through = text("through");
     let mut out = Vec::new();
     let mut way = |out: &mut Vec<Value>,
                    id_src: &str,
@@ -1079,6 +1091,9 @@ fn open_way(
         }
         if let Some(d) = description {
             props["description"] = json!(d);
+        }
+        if let Some(t) = through {
+            props["through"] = json!(t);
         }
         if hidden {
             props["hidden"] = json!(true);
@@ -1200,6 +1215,22 @@ fn truth_at(state: &WorldState, loc: &EntityId) -> String {
         out.push_str("Hidden from view:\n");
         for c in concealed {
             out.push_str(&format!("- {c}\n"));
+        }
+    }
+    let watchers = perceive::watchers(state, loc);
+    if !watchers.is_empty() {
+        out.push_str("Watching or listening in from elsewhere (they perceive this place's public_text as far as their way allows; give them observers text keyed by id to say otherwise):\n");
+        for (w, exit, t) in watchers {
+            let lets = match (t.sight, t.sound) {
+                (true, Some(_)) => "sight and sound",
+                (true, None) => "sight only",
+                (false, Some(tn_core::Fidelity::Muffled)) => "muffled sound",
+                (false, _) => "sound",
+            };
+            out.push_str(&format!(
+                "- {} [{}] at {} [{}] ({lets})\n",
+                w.name, w.id, exit.name, exit.id
+            ));
         }
     }
     out
@@ -1558,7 +1589,7 @@ impl Resolver {
              - Failure and partial success are normal. Prefer outcomes that keep the story moving (\"yes, but\" or \"no, and\").\n\
              - Attempts listed together happen at the same moment; rule them together.\n\
              - {improvise}\n\
-             - Change the world only through state_changes, using ids that exist. Opening a container: set_prop closed=false. Unlocking: set_prop locked=false. Revealing something hidden: set_prop hidden=null. Someone finds a hidden way out that others haven't: add their id to its revealed_to list instead. Picking something up: move_to the character. Someone dies: set_prop dead=true on them (only for death, not for being hurt or knocked out).\n\
+             - Change the world only through state_changes, using ids that exist. Opening a container: set_prop closed=false. Unlocking: set_prop locked=false. Revealing something hidden: set_prop hidden=null. Someone finds a hidden way out that others haven't: add their id to its revealed_to list instead. Someone watching or listening at a way out (peeking through a curtain, an ear to a door, an eye to a keyhole): set_prop watching=<the exit's id> on them, and from then on they perceive the far side as far as the way allows; null ends it (moving away ends it by itself). What a way lets through is its through prop: \"open\" (sight and sound), \"sound\", \"muffled\" or \"none\"; change it when a door opens, a curtain is drawn back, a hole is knocked through. Picking something up: move_to the character. Someone dies: set_prop dead=true on them (only for death, not for being hurt or knocked out).\n\
              - Something the world itself will do later because of this (a guard due back, a fuse burning down): put it in later, and it will happen then. Characters' own choices never go there. inspect looks up anything or anyone elsewhere.\n\
              - The world can be changed by anyone with the power to change it. Something damaged, built, carved or left behind that should stay part of the scene: create it as an item with props fixed=true (rubble, a scorch mark, a carved sigil), or set_prop or destroy what's there. A wall smashed through, a tunnel dug, a portal opened: open_way, to the place it leads into if it exists, or with a hint for somewhere new. A door torn off or a passage caved in: set_prop on the exit or destroy it. Changes to things and people last too: set_prop or rename them, and when a change alters how a place, a thing or a person looks as a whole (a fire, a flood, a ceiling fallen in, a blade reforged, a face scarred, someone turned to stone), ask for it to be redescribed with redescribe, saying what changed and how many recent events to read. Only rule a change the actor really could make.\n\
              - Do not invent major new places or people except as above. Stay consistent with the established facts and recent events; do not contradict them.\n\

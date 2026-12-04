@@ -567,6 +567,11 @@ pub struct ExitDef {
     pub back: Option<String>,
     #[serde(default)]
     pub back_direction: Option<String>,
+    /// What sight and sound pass through to someone watching or listening at
+    /// it: "open", "sound", "muffled" or "none". Unset: open for a short,
+    /// open way; muffled when closed; none for a long way.
+    #[serde(default)]
+    pub through: Option<String>,
     /// For example `locked = true` and `key = "iron_key"`.
     #[serde(default)]
     pub props: toml::Table,
@@ -984,6 +989,14 @@ impl WorldFile {
         }
         for e in &self.exits {
             add(&e.id)?;
+            if let Some(t) = &e.through
+                && !["open", "sound", "muffled", "none"].contains(&t.trim().to_lowercase().as_str())
+            {
+                return Err(WorldError::Invalid(format!(
+                    "exit {}: through is \"open\", \"sound\", \"muffled\" or \"none\", not {t:?}",
+                    e.id
+                )));
+            }
             match (&e.to, &e.hint) {
                 (Some(_), _) => {}
                 (None, Some(h)) if !h.trim().is_empty() => {
@@ -1425,6 +1438,9 @@ impl WorldFile {
                 |id: String, from: &str, to: ExitTarget, name: &str, dir: &Option<String>| {
                     let mut props = to_json(&e.props);
                     props.insert("travel_secs".into(), json!(e.travel_secs));
+                    if let Some(t) = &e.through {
+                        props.insert("through".into(), json!(t));
+                    }
                     if let Some(d) = dir {
                         props.insert("direction".into(), json!(d));
                     }

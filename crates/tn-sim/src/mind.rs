@@ -289,7 +289,7 @@ pub fn mind_tools(private: bool) -> Vec<ToolDef> {
     out.push(tool("use", "Use something you carry or something here, optionally on something else.", json!({"item": s("Id or name."), "target": s("Optional target, id or name."), "how": s("What you do with it.")}), &["item"]));
     out.push(tool(
         "act",
-        "Attempt any other physical action, such as searching, climbing, fighting or hiding (\"hide behind the crates\"). The world decides whether it works. Not for speaking: use say for anything you say aloud.",
+        "Attempt any other physical action, such as searching, climbing, fighting, hiding (\"hide behind the crates\") or watching and listening at a way out (\"peek through the curtain into the hall\"). The world decides whether it works. Not for speaking: use say for anything you say aloud.",
         json!({"description": s("The action, plainly and briefly, e.g. \"pull the iron ring on the trapdoor\". Only what you do, not its outcome or how others react.")}),
         &["description"],
     ));

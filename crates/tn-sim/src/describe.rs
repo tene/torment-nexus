@@ -396,7 +396,52 @@ pub fn look_around(state: &WorldState, observer: &EntityId) -> String {
         out.push_str("\nWays out:\n- ");
         out.push_str(&exits.join("\n- "));
     }
+    if let Some(me) = state.get(observer)
+        && let Some(exit) = crate::perceive::watching(state, me)
+    {
+        let t = crate::perceive::through(exit);
+        let how = match (t.sight, t.sound) {
+            (true, _) => "watching and listening",
+            (false, Some(_)) => "listening",
+            (false, None) => "trying to watch, though nothing gets through",
+        };
+        out.push_str(&format!(
+            "\nYou are {how} at {}: you perceive what happens beyond it. Moving away ends it.",
+            exit.name
+        ));
+    }
     out
+}
+
+/// What can be seen through a way out from where it starts: the place beyond,
+/// who is there and what lies about. None if sight doesn't get through.
+pub fn glimpse(state: &WorldState, observer: &EntityId, exit: &Entity) -> Option<String> {
+    let Some(ExitTarget::Location { id }) = &exit.target else {
+        return None;
+    };
+    if !crate::perceive::through(exit).sight {
+        return None;
+    }
+    let place = state.get(id)?;
+    let mut out = format!("Beyond it you can see {} [{}].", place.name, place.id);
+    let people: Vec<String> = characters_at(state, id)
+        .into_iter()
+        .filter(|c| &c.id != observer && crate::visibility::sees(state, observer, &c.id))
+        .map(|c| recognize::label(state, observer, c))
+        .collect();
+    if people.is_empty() {
+        out.push_str(" Nobody is in view.");
+    } else {
+        out.push_str(&format!(" In view: {}.", people.join(", ")));
+    }
+    let items: Vec<String> = visible_items(state, id)
+        .into_iter()
+        .map(|i| i.name.clone())
+        .collect();
+    if !items.is_empty() {
+        out.push_str(&format!(" You can make out {}.", items.join(", ")));
+    }
+    Some(out)
 }
 
 /// What a character sees on looking at one thing.
@@ -417,7 +462,12 @@ pub fn look_at(state: &WorldState, observer: &EntityId, target: &EntityId) -> St
         format!("{} [{}]: {}", e.name, e.id, description(e))
     };
     match e.kind {
-        EntityKind::Exit => out = format!("{}. {}", exit_label(state, e), description(e)),
+        EntityKind::Exit => {
+            out = format!("{}. {}", exit_label(state, e), description(e));
+            if let Some(g) = glimpse(state, observer, e) {
+                out = format!("{} {g}", out.trim_end());
+            }
+        }
         EntityKind::Character => {
             let worn: Vec<String> = e
                 .equipped
