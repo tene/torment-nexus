@@ -115,6 +115,16 @@ pub fn find(state: &WorldState, observer: &EntityId, reference: &str) -> Option<
     if let Some(e) = candidates.iter().find(|e| e.id.as_str() == r) {
         return Some(e.id.clone());
     }
+    // A whole line copied from a listing, ending in its id:
+    // "the stairs up (up), to The Old Pump Station [pump_back]".
+    if let Some(open) = r.rfind('[')
+        && r.ends_with(']')
+        && let Some(e) = candidates
+            .iter()
+            .find(|e| e.id.as_str() == r[open + 1..r.len() - 1].trim())
+    {
+        return Some(e.id.clone());
+    }
     if let Some(e) = recognize::by_alias(state, r)
         && candidates.iter().any(|c| c.id == e.id)
     {
