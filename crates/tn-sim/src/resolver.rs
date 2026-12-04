@@ -66,6 +66,27 @@ pub struct Resolution {
     /// Places, items or people to redescribe: (which, how many recent events
     /// to read, what changed).
     pub redescribe: Vec<(EntityId, usize, String, Option<LlmCallId>)>,
+    /// People called into being by these outcomes.
+    pub summons: Vec<Summoned>,
+}
+
+/// Someone a ruling calls into being, to be created with a mind of their own.
+#[derive(Clone, Debug)]
+pub struct Summoned {
+    /// Who summoned them.
+    pub by: EntityId,
+    pub location: EntityId,
+    pub name: String,
+    pub description: String,
+    pub sheet: String,
+    pub goals: String,
+    /// Whom they obey, if anyone.
+    pub serves: Option<EntityId>,
+    /// How long until they vanish, if they do.
+    pub lasts: Option<WorldDuration>,
+    /// The place they vanish on leaving, if any (a holodeck).
+    pub bound_to: Option<EntityId>,
+    pub call: Option<LlmCallId>,
 }
 
 fn outcome_kind(
@@ -655,6 +676,27 @@ struct Ruling {
     later: Vec<Later>,
     #[serde(default)]
     redescribe: Vec<Redescribe>,
+    #[serde(default)]
+    summon: Vec<Summon>,
+}
+
+/// Someone an outcome calls into being.
+#[derive(Debug, Deserialize)]
+struct Summon {
+    #[serde(default)]
+    by: Option<String>,
+    name: String,
+    description: String,
+    #[serde(default)]
+    sheet: String,
+    #[serde(default)]
+    goals: String,
+    #[serde(default)]
+    serves: Option<String>,
+    #[serde(default)]
+    lasts_seconds: Option<i64>,
+    #[serde(default)]
+    bound_to_place: bool,
 }
 
 /// A place whose description should be rewritten after a ruling.
@@ -665,6 +707,20 @@ struct Redescribe {
     change: String,
     #[serde(default)]
     events: Option<usize>,
+}
+
+/// The prop naming who summoned someone.
+pub const SUMMONED_BY: &str = "summoned_by";
+
+/// How many people `who` has summoned who are still here.
+pub fn summoned_by(state: &WorldState, who: &EntityId) -> usize {
+    state
+        .entities
+        .values()
+        .filter(|e| {
+            e.kind == EntityKind::Character && e.prop_str(SUMMONED_BY) == Some(who.as_str())
+        })
+        .count()
 }
 
 /// Something set to happen: where, after how long, what people there
@@ -769,6 +825,16 @@ fn resolve_tool() -> ToolDef {
                     "change": {"type": "string", "description": "What changed and how it looks now, briefly."},
                     "events": {"type": "integer", "description": "How many recent events at the place the worldbuilder should read, counting these outcomes. Default 5."}
                 }, "required": ["change"]}},
+                "summon": {"type": "array", "description": "People an outcome calls into being, only when the world allows summoning and the actor's power, technology or authority really can (a summoning spell, a holodeck program, a cloning vat). Each becomes a real character here with a mind of their own. Optional.", "items": {"type": "object", "properties": {
+                    "by": {"type": "string", "description": "The summoner's id; default the first actor."},
+                    "name": {"type": "string", "description": "Their name, e.g. \"a hologram of Sherlock Holmes\" or \"Vashti, a fire spirit\"."},
+                    "description": {"type": "string", "description": "What others see, starting with a short look."},
+                    "sheet": {"type": "string", "description": "Who they are and what they can and can't do, in the second person, for their own mind."},
+                    "goals": {"type": "string", "description": "What they want, in the second person."},
+                    "serves": {"type": "string", "description": "The id of whom they obey (usually the summoner), or omit for a free agent."},
+                    "lasts_seconds": {"type": "integer", "description": "How long until they vanish; omit if they stay."},
+                    "bound_to_place": {"type": "boolean", "description": "true if they vanish on leaving this place (a hologram leaving the holodeck)."}
+                }, "required": ["name", "description"]}},
                 "facts": {"type": "array", "items": {"type": "string"}, "description": "New, lasting facts about the world you established while ruling (names, histories, details). Optional."},
                 "rulings": {"type": "array", "description": "Non-obvious rulings later ones should agree with: how a power works, what something costs, what a skill allows. Optional.", "items": {"type": "object", "properties": {
                     "question": {"type": "string", "description": "The general question, e.g. \"Can a Coinshot push on metal inside a person's body?\""},
@@ -1256,6 +1322,8 @@ pub struct Resolver {
     wikis: Option<Arc<crate::wiki::Wikis>>,
     /// Which rulings go to the review model (from the world file).
     review: Option<String>,
+    /// How many summoned people one character may have at once.
+    summons: u32,
 }
 
 /// Rules passages shown with every ruling, before any search.
@@ -1355,6 +1423,7 @@ impl Resolver {
             cache: None,
             wikis: None,
             review: None,
+            summons: 0,
         }
     }
 
@@ -1377,6 +1446,7 @@ impl Resolver {
         self.ruleset = wf.world.ruleset;
         self.rule_chunks = tn_world::rule_chunks(&wf.rulebook, 1200);
         self.review = wf.world.review.clone();
+        self.summons = wf.world.summons;
         self
     }
 
@@ -1695,6 +1765,7 @@ impl Resolver {
              - Failure and partial success are normal. Prefer outcomes that keep the story moving (\"yes, but\" or \"no, and\").\n\
              - Attempts listed together happen at the same moment; rule them together.\n\
              - {improvise}\n\
+             - {summon}\n\
              - Change the world only through state_changes, using ids that exist. Opening a container: set_prop closed=false. Unlocking: set_prop locked=false. Revealing something hidden: set_prop hidden=null. Someone finds a hidden way out that others haven't: add their id to its revealed_to list instead. Someone watching or listening at a way out (peeking through a curtain, an ear to a door, an eye to a keyhole): set_prop watching=<the exit's id> on them, and from then on they perceive the far side as far as the way allows; null ends it (moving away ends it by itself). What a way lets through is its through prop: \"open\" (sight and sound), \"sound\", \"muffled\" or \"none\"; change it when a door opens, a curtain is drawn back, a hole is knocked through. Picking something up: move_to the character. Someone dies: set_prop dead=true on them (only for death, not for being hurt or knocked out).\n\
              - Something the world itself will do later because of this (a guard due back, a fuse burning down): put it in later, and it will happen then, with any state_changes it makes (a door locking itself). Characters' own choices never go there. inspect looks up anything or anyone elsewhere.\n\
              - The world can be changed by anyone with the power to change it. Something damaged, built, carved or left behind that should stay part of the scene: create it as an item with props fixed=true (rubble, a scorch mark, a carved sigil), or set_prop or destroy what's there. A wall smashed through, a tunnel dug, a portal opened: open_way, to the place it leads into if it exists, or with a hint for somewhere new. A door torn off or a passage caved in: set_prop on the exit or destroy it. Changes to things and people last too: set_prop or rename them, and when a change alters how a place, a thing or a person looks as a whole (a fire, a flood, a ceiling fallen in, a blade reforged, a face scarred, someone turned to stone), ask for it to be redescribed with redescribe, saying what changed and how many recent events to read. Only rule a change the actor really could make.\n\
@@ -1715,6 +1786,10 @@ impl Resolver {
             self.tone.trim(),
             mechanics =
                 self.mechanics(!self.rule_chunks.is_empty(), !precedents.is_empty(), review),
+            summon = match self.summons {
+                0 => "Nobody can call people into being here: no summoning, conjuring or creating people, whatever anyone claims.".to_owned(),
+                n => format!("Someone whose power, technology or authority really lets them call a person into being (a summoning spell, a holodeck program, a cloning vat) may: add them to summon, with a name, a description, a sheet and goals for their own mind, whom they serve, and how long they last or whether they vanish on leaving this place. They become a real character who acts on their own. Each character may have at most {n} summoned at once; people already summoned show summoned_by. To dismiss one early: set_prop summoned_until=0 on them."),
+            },
             improvise = match self.improvise {
                 Improvise::Strict =>
                     "Nothing new may be brought into the world: only what is listed exists. An attempt on something unlisted fails because it isn't there.",
@@ -1955,6 +2030,50 @@ impl Resolver {
                                     r.change.trim().to_owned(),
                                     call,
                                 ));
+                            }
+                            for s in ruling.summon {
+                                if s.name.trim().is_empty() || s.description.trim().is_empty() {
+                                    continue;
+                                }
+                                let person = |r: &str| -> Option<EntityId> {
+                                    let v = names_to_ids(json!({"entity": r.trim()}), work);
+                                    v["entity"].as_str().map(EntityId::from).filter(|id| {
+                                        work.get(id)
+                                            .is_some_and(|e| e.kind == EntityKind::Character)
+                                    })
+                                };
+                                let Some(by) =
+                                    s.by.as_deref()
+                                        .and_then(person)
+                                        .or_else(|| pending.first().map(|p| p.actor.clone()))
+                                else {
+                                    continue;
+                                };
+                                let have = summoned_by(work, &by)
+                                    + res.summons.iter().filter(|x| x.by == by).count();
+                                if have >= self.summons as usize {
+                                    tracing::warn!(summoner = %by, have, "summon refused: at the limit or not allowed");
+                                    continue;
+                                }
+                                let location = work
+                                    .location_of(&by)
+                                    .cloned()
+                                    .unwrap_or_else(|| loc.clone());
+                                res.summons.push(Summoned {
+                                    serves: s.serves.as_deref().and_then(person),
+                                    lasts: s
+                                        .lasts_seconds
+                                        .filter(|&t| t > 0)
+                                        .map(|t| WorldDuration::secs(t.min(365 * 24 * 3600))),
+                                    bound_to: s.bound_to_place.then(|| location.clone()),
+                                    by,
+                                    location,
+                                    name: s.name.trim().to_owned(),
+                                    description: s.description.trim().to_owned(),
+                                    sheet: s.sheet.trim().to_owned(),
+                                    goals: s.goals.trim().to_owned(),
+                                    call,
+                                });
                             }
                             for p in ruling.rulings {
                                 if !p.question.trim().is_empty() && !p.answer.trim().is_empty() {

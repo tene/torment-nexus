@@ -927,6 +927,7 @@ impl Engine {
                 extra,
                 &format!("{} arrives, sent by {}", sp.name, f.name),
                 source.clone(),
+                true,
             )
             .await?;
         }
@@ -946,6 +947,7 @@ impl Engine {
         extra: tn_core::Props,
         summary: &str,
         source: Source,
+        announce: bool,
     ) -> Result<EntityId, SimError> {
         let (_, state) = self.store.head_state(self.branch).await?;
         let id = crate::worldbuild::fresh_id(&state, &[], name);
@@ -976,7 +978,11 @@ impl Engine {
             self.busy
                 .insert(id.clone(), self.now + WorldDuration::secs(5));
         }
-        let perceptions = crate::perceive::entrance(&after, &id, "");
+        // Someone summoned was seen appearing in the ruling that made them.
+        let perceptions: Vec<PerceptionDraft> = crate::perceive::entrance(&after, &id, "")
+            .into_iter()
+            .filter(|p| announce || p.observer == id)
+            .collect();
         self.wake(&perceptions, &[&id], &after);
         self.write(
             EventDraft::new(
@@ -1208,6 +1214,7 @@ impl Engine {
                         tn_core::Props::new(),
                         &summary,
                         source.clone(),
+                        true,
                     )
                     .await?;
                     format!(
@@ -2173,6 +2180,12 @@ fn watcher_holds(w: &tn_world::WatcherDef, state: &WorldState) -> bool {
 }
 
 /// Untimed schedules that have fired, kept on the first thing they watch.
+/// Whom a summoned person obeys.
+const SERVES: &str = "serves";
+/// World time (ms) when a summoned person fades away.
+const SUMMONED_UNTIL: &str = "summoned_until";
+/// The place a summoned person can't leave.
+const BOUND_TO: &str = "bound_to";
 const SCHEDULES_DONE: &str = "schedules_done";
 
 fn schedule_done(state: &WorldState, s: &tn_world::ScheduleDef) -> bool {
@@ -2182,6 +2195,16 @@ fn schedule_done(state: &WorldState, s: &tn_world::ScheduleDef) -> bool {
         .and_then(|e| e.props.get(SCHEDULES_DONE))
         .and_then(serde_json::Value::as_array)
         .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(s.id.as_str())))
+}
+
+/// When the next summoned person fades away, if anyone will.
+fn next_fading(state: &WorldState) -> Option<WorldTime> {
+    state
+        .entities
+        .values()
+        .filter_map(|e| e.props.get(SUMMONED_UNTIL)?.as_i64())
+        .min()
+        .map(WorldTime)
 }
 
 fn conditions_hold(when: &[tn_world::ConditionDef], state: &WorldState) -> bool {
@@ -2234,6 +2257,7 @@ impl Engine {
     /// Run one beat. Returns a reason when the run should stop.
     pub async fn step(&mut self) -> Result<Option<StopReason>, SimError> {
         self.handle_deaths().await?;
+        self.dismiss_summons().await?;
         self.fire_setters().await?;
         self.fire_schedules().await?;
         self.fire_rewards().await?;
@@ -2291,6 +2315,15 @@ impl Engine {
         {
             self.now = self.now.max(s);
             self.fire_scheduled().await?;
+            return Ok(None);
+        }
+        // So does a summoned person's time running out.
+        if let Some(s) = next_fading(&state)
+            && self.busy.values().min().is_some_and(|t| s <= *t)
+            && self.config.until.is_none_or(|u| s <= u)
+        {
+            self.now = self.now.max(s);
+            self.dismiss_summons().await?;
             return Ok(None);
         }
         // So does something the world itself is set to do.
@@ -3758,6 +3791,151 @@ impl Engine {
         }
         for (who, n, change, _call) in res.redescribe {
             self.redescribe(&who, n, &change).await?;
+        }
+        for s in res.summons {
+            self.summon(s).await?;
+        }
+        Ok(())
+    }
+
+    /// Bring someone a ruling summoned into the world, with a mind of their
+    /// own.
+    async fn summon(&mut self, s: crate::resolver::Summoned) -> Result<(), SimError> {
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let name_of = |id: &EntityId| crate::describe::name_of(&state, id);
+        let mut sheet = s.sheet.clone();
+        let mut add = |line: String| {
+            if !sheet.is_empty() {
+                sheet.push_str("\n\n");
+            }
+            sheet.push_str(&line);
+        };
+        add(format!("You were summoned by {}.", name_of(&s.by)));
+        if let Some(m) = &s.serves {
+            add(format!(
+                "You serve {} [{m}]: you obey their commands as best you can.",
+                name_of(m)
+            ));
+        }
+        if let Some(d) = s.lasts {
+            add(format!(
+                "You will fade away in about {} minutes.",
+                (d.0 / 60_000).max(1)
+            ));
+        }
+        if let Some(b) = &s.bound_to {
+            add(format!("You cannot exist outside {}.", name_of(b)));
+        }
+        let mut extra = tn_core::Props::new();
+        extra.insert(
+            crate::resolver::SUMMONED_BY.into(),
+            serde_json::json!(s.by.as_str()),
+        );
+        if let Some(m) = &s.serves {
+            extra.insert(SERVES.into(), serde_json::json!(m.as_str()));
+        }
+        if let Some(d) = s.lasts {
+            extra.insert(
+                SUMMONED_UNTIL.into(),
+                serde_json::json!((self.now + d).millis()),
+            );
+        }
+        if let Some(b) = &s.bound_to {
+            extra.insert(BOUND_TO.into(), serde_json::json!(b.as_str()));
+        }
+        if self.growth.is_none() {
+            tracing::warn!(name = %s.name, "summoned without a mind: no worldbuilder setup");
+        }
+        let id = self
+            .add_person(
+                &s.name,
+                &s.description,
+                &sheet,
+                &s.goals,
+                &s.location,
+                extra,
+                &format!("{} is summoned by {}", s.name, name_of(&s.by)),
+                Source::Resolver { call: s.call },
+                false,
+            )
+            .await?;
+        // They know who called them, and the summoner knows them.
+        let (_, after) = self.store.head_state(self.branch).await?;
+        let mut pairs = vec![(s.by.clone(), id.clone()), (id.clone(), s.by.clone())];
+        if let Some(m) = &s.serves {
+            pairs.push((id.clone(), m.clone()));
+        }
+        let ops = crate::recognize::introduce_all(&after, &pairs);
+        if !ops.is_empty() {
+            self.write(
+                EventDraft::new(self.now, EventKind::StateChange(ops), Visibility::System),
+                vec![],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Summoned people whose time is up, or who have left the place they are
+    /// bound to, fade away; what they carried falls where they stood.
+    async fn dismiss_summons(&mut self) -> Result<(), SimError> {
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let now = self.now.millis();
+        let gone: Vec<EntityId> = state
+            .entities
+            .values()
+            .filter(|e| {
+                e.kind == EntityKind::Character
+                    && e.props.contains_key(crate::resolver::SUMMONED_BY)
+            })
+            .filter(|e| {
+                let expired = e
+                    .props
+                    .get(SUMMONED_UNTIL)
+                    .and_then(serde_json::Value::as_i64)
+                    .is_some_and(|t| t <= now);
+                let strayed = e
+                    .prop_str(BOUND_TO)
+                    .is_some_and(|b| state.location_of(&e.id).map(|l| l.as_str()) != Some(b));
+                expired || strayed
+            })
+            .map(|e| e.id.clone())
+            .collect();
+        for who in gone {
+            let (_, state) = self.store.head_state(self.branch).await?;
+            let Some(e) = state.get(&who) else { continue };
+            let perceptions: Vec<PerceptionDraft> = crate::perceive::bystanders(&state, &who)
+                .into_iter()
+                .filter(|o| crate::visibility::sees(&state, o, &who))
+                .map(|o| {
+                    let shown = if crate::recognize::knows(&state, &o, &who) {
+                        e.name.clone()
+                    } else {
+                        crate::recognize::looks(&state, e)
+                    };
+                    PerceptionDraft::full(
+                        o,
+                        tn_core::Sense::Sight,
+                        format!("{} fades away.", crate::recognize::capitalize(&shown)),
+                    )
+                })
+                .collect();
+            let loc = state.location_of(&who).cloned();
+            let mut draft = EventDraft::new(
+                self.now,
+                EventKind::StateChange(vec![tn_core::StateOp::Destroy {
+                    entity: who.clone(),
+                }]),
+                Visibility::Perceivable,
+            );
+            if let Some(l) = loc {
+                draft = draft.at(l);
+            }
+            self.write(draft, perceptions).await?;
+            tracing::info!(character = %who, "summon faded");
+            self.busy.remove(&who);
+            self.waiting.remove(&who);
+            self.minds.remove(&who);
         }
         Ok(())
     }
