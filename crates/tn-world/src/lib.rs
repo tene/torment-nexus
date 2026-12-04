@@ -155,6 +155,14 @@ pub struct WorldMeta {
     /// dying, and who can make save points and return to them.
     #[serde(default)]
     pub time_travel: Option<TimeTravel>,
+    /// Kinds of weather outdoor places cycle through, a new pick every six
+    /// hours: `["clear", "overcast", "light rain", "fog"]`. Empty: none.
+    #[serde(default)]
+    pub weather: Vec<String>,
+    /// Whether characters grow hungry and tired over time (default true).
+    /// Injuries heal either way.
+    #[serde(default = "yes")]
+    pub needs: bool,
 }
 
 /// `[world.time_travel]`.
@@ -520,6 +528,13 @@ pub struct LocationDef {
     pub x: Option<f64>,
     #[serde(default)]
     pub y: Option<f64>,
+    /// Under the open sky: lit by day, dark at night, and showing the weather.
+    #[serde(default)]
+    pub outdoors: bool,
+    /// "bright", "dim" or "dark", whatever the hour: a windowless cellar is
+    /// "dark". Unset: bright indoors, by the sky outdoors.
+    #[serde(default)]
+    pub light: Option<String>,
     #[serde(default)]
     pub props: toml::Table,
 }
@@ -1418,6 +1433,12 @@ impl WorldFile {
         for l in &self.locations {
             let mut props = to_json(&l.props);
             props.insert("description".into(), json!(l.description));
+            if l.outdoors {
+                props.insert("outdoors".into(), json!(true));
+            }
+            if let Some(light) = &l.light {
+                props.insert("light".into(), json!(light.trim().to_lowercase()));
+            }
             if let Some((x, y)) = positions.get(&EntityId::from(l.id.as_str())) {
                 props.insert("x".into(), json!((x * 10.0).round() / 10.0));
                 props.insert("y".into(), json!((y * 10.0).round() / 10.0));

@@ -242,6 +242,10 @@ pub struct Engine {
     /// Deeds waiting to be judged.
     deeds: Vec<crate::watchers::Deed>,
     beats_since_judged: u32,
+    /// The sky last set on outdoor places: (daylight, weather).
+    sky: Option<(&'static str, Option<String>)>,
+    /// When each sleeper will wake if nothing disturbs them.
+    sleep_until: BTreeMap<EntityId, WorldTime>,
     /// A judged watcher ended the scenario.
     ended: Option<String>,
     /// Plays factions' offscreen turns, if set.
@@ -377,6 +381,8 @@ impl Engine {
             judge: None,
             deeds: Vec::new(),
             beats_since_judged: 0,
+            sky: None,
+            sleep_until: BTreeMap::new(),
             ended: None,
             factions: None,
             director: None,
@@ -423,6 +429,25 @@ impl Engine {
         // Each observer reads people they don't know by name as what they look like.
         if !perceptions.is_empty() {
             let (_, state) = self.store.head_state(self.branch).await?;
+            // Sleepers perceive only what would wake them: their name, a
+            // shout, words to them, a touch, a message, or their own doing.
+            perceptions.retain(|p| {
+                let Some(o) = state.get(&p.observer).filter(|o| crate::body::is_asleep(o)) else {
+                    return true;
+                };
+                let first = o.name.split_whitespace().next().unwrap_or("");
+                match p.channel {
+                    tn_core::Sense::Proprioception
+                    | tn_core::Sense::Touch
+                    | tn_core::Sense::Message => true,
+                    tn_core::Sense::Sound => {
+                        p.text.contains("shout")
+                            || p.text.contains(" to you")
+                            || (!first.is_empty() && p.text.contains(first))
+                    }
+                    _ => false,
+                }
+            });
             // Posts on a channel are signed, not seen, so they keep their names.
             for p in perceptions
                 .iter_mut()
@@ -2245,6 +2270,15 @@ impl Engine {
             self.fire_scheduled().await?;
             return Ok(None);
         }
+        // So does a change in the sky, if anyone is outdoors to see it.
+        if let Some(s) = self.next_sky_change(&state)
+            && self.busy.values().min().is_some_and(|t| s <= *t)
+            && self.config.until.is_none_or(|u| s <= u)
+        {
+            self.now = self.now.max(s);
+            self.tick_world().await?;
+            return Ok(None);
+        }
         let Some(t) = self.busy.values().min().copied() else {
             return Ok(Some(if awaiting {
                 StopReason::AwaitingChoices
@@ -2278,6 +2312,11 @@ impl Engine {
                 }
                 return Err(e);
             }
+        }
+        self.tick_world().await?;
+        let due = self.sleepers(due).await?;
+        if due.is_empty() {
+            return Ok(None);
         }
         let (_, state) = self.store.head_state(self.branch).await?;
 
@@ -2407,6 +2446,237 @@ impl Engine {
             return Err(e);
         }
         Ok(None)
+    }
+
+    /// When the light or the weather next changes over an outdoor place with
+    /// someone in it, if ever.
+    fn next_sky_change(&self, state: &WorldState) -> Option<WorldTime> {
+        let watched = state.entities.values().any(|e| {
+            e.kind == EntityKind::Character
+                && self.minds.contains_key(&e.id)
+                && state
+                    .location_of(&e.id)
+                    .and_then(|l| state.get(l))
+                    .is_some_and(crate::light::is_outdoors)
+        });
+        if !watched {
+            return None;
+        }
+        let kinds = &self.world.world.weather;
+        let now = crate::light::sky_at(self.now, kinds);
+        let hour = 3_600_000;
+        let mut t = WorldTime((self.now.millis().div_euclid(hour) + 1) * hour);
+        for _ in 0..48 {
+            if crate::light::sky_at(t, kinds) != now {
+                return Some(t);
+            }
+            t = WorldTime(t.millis() + hour);
+        }
+        None
+    }
+
+    /// Let time act on the world: the sky over outdoor places, and the
+    /// bodies of the people in it. Whoever notices a change is told.
+    async fn tick_world(&mut self) -> Result<(), SimError> {
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let mut ops = Vec::new();
+        let mut told: Vec<PerceptionDraft> = Vec::new();
+        let sky = crate::light::sky_at(self.now, &self.world.world.weather);
+        if self.sky.as_ref() != Some(&sky) {
+            let first = self.sky.is_none();
+            for place in state
+                .entities
+                .values()
+                .filter(|e| e.kind == EntityKind::Location && crate::light::is_outdoors(e))
+            {
+                let mut changed = Vec::new();
+                if place.prop_str(crate::light::DAYLIGHT) != Some(sky.0) {
+                    ops.push(tn_core::StateOp::SetProp {
+                        entity: place.id.clone(),
+                        key: crate::light::DAYLIGHT.into(),
+                        value: serde_json::json!(sky.0),
+                    });
+                    if !first {
+                        changed.push(match (place.prop_str(crate::light::DAYLIGHT), sky.0) {
+                            (Some("night"), "twilight") => "The sky begins to lighten.".to_owned(),
+                            (_, "day") => "Full daylight comes.".to_owned(),
+                            (_, "twilight") => "The light begins to fail.".to_owned(),
+                            _ => "Night falls.".to_owned(),
+                        });
+                    }
+                }
+                if let Some(w) = &sky.1
+                    && place.prop_str(crate::light::WEATHER) != Some(w.as_str())
+                {
+                    ops.push(tn_core::StateOp::SetProp {
+                        entity: place.id.clone(),
+                        key: crate::light::WEATHER.into(),
+                        value: serde_json::json!(w),
+                    });
+                    if !first {
+                        changed.push(format!("The weather turns: {w}."));
+                    }
+                }
+                if !changed.is_empty() {
+                    let text = changed.join(" ");
+                    for c in crate::describe::characters_at(&state, &place.id) {
+                        told.push(PerceptionDraft::full(
+                            c.id.clone(),
+                            tn_core::Sense::Sight,
+                            text.clone(),
+                        ));
+                    }
+                }
+            }
+            self.sky = Some(sky);
+        }
+        let needs = self.world.world.needs;
+        for e in state.entities.values().filter(|e| {
+            e.kind == EntityKind::Character
+                && !crate::timetravel::is_dead(e)
+                && (self.minds.contains_key(&e.id)
+                    || crate::body::level(e, crate::body::INJURY) > 0)
+        }) {
+            let mind = self.minds.contains_key(&e.id);
+            let body = crate::body::advance(e, self.now, needs && mind);
+            for op in &body {
+                if let tn_core::StateOp::SetProp { key, value, .. } = op
+                    && mind
+                {
+                    let was = crate::body::level(e, key);
+                    let now = value.as_i64().unwrap_or(0);
+                    let text = match (key.as_str(), now > was, now) {
+                        (crate::body::HUNGER, true, 1) => "You are getting peckish.",
+                        (crate::body::HUNGER, true, 2) => "You are hungry.",
+                        (crate::body::HUNGER, true, _) => "You are starving.",
+                        (crate::body::FATIGUE, true, 1) => "You are getting tired.",
+                        (crate::body::FATIGUE, true, 2) => "You are exhausted.",
+                        (crate::body::FATIGUE, true, _) => "You can barely stay on your feet.",
+                        (crate::body::INJURY, false, 0) => "Your injuries have healed.",
+                        (crate::body::INJURY, false, _) => "Your injuries are healing.",
+                        _ => continue,
+                    };
+                    told.push(PerceptionDraft::full(
+                        e.id.clone(),
+                        tn_core::Sense::Proprioception,
+                        text.to_owned(),
+                    ));
+                }
+            }
+            ops.extend(body);
+        }
+        if ops.is_empty() {
+            return Ok(());
+        }
+        // Sleepers don't notice the sky or a rumbling stomach.
+        told.retain(|p| !state.get(&p.observer).is_some_and(crate::body::is_asleep));
+        self.write(
+            EventDraft::new(self.now, EventKind::StateChange(ops), Visibility::System)
+                .source(Source::Engine),
+            vec![],
+        )
+        .await?;
+        if !told.is_empty() {
+            self.wake(&told, &[], &state);
+            self.write(
+                EventDraft::new(
+                    self.now,
+                    EventKind::Outcome {
+                        summary: "Time passes".into(),
+                        public_text: String::new(),
+                        hidden_truth: None,
+                        duration: None,
+                    },
+                    Visibility::Perceivable,
+                )
+                .source(Source::Engine),
+                told,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Sleepers among those due: one who was disturbed wakes and acts; one
+    /// rested wakes and acts; anyone else sleeps on.
+    async fn sleepers(&mut self, due: Vec<EntityId>) -> Result<Vec<EntityId>, SimError> {
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let mut out = Vec::new();
+        for who in due {
+            let Some(e) = state.get(&who).filter(|e| crate::body::is_asleep(e)) else {
+                self.sleep_until.remove(&who);
+                out.push(who);
+                continue;
+            };
+            let until = self.sleep_until.get(&who).copied();
+            let woken = until.is_some_and(|u| self.now < u);
+            let rested = until.is_some() && crate::body::level(e, crate::body::FATIGUE) == 0;
+            if !woken && !rested {
+                let u = match until {
+                    Some(u) if u > self.now => u,
+                    _ => self.now + crate::body::sleep_for(e),
+                };
+                self.sleep_until.insert(who.clone(), u);
+                self.waiting.remove(&who);
+                self.busy.insert(who, u);
+                continue;
+            }
+            self.sleep_until.remove(&who);
+            let text = if woken {
+                "You wake with a start."
+            } else {
+                "You wake, rested."
+            };
+            let loc = state.location_of(&who).cloned();
+            let mut d = EventDraft::new(
+                self.now,
+                EventKind::StateChange(vec![tn_core::StateOp::SetProp {
+                    entity: who.clone(),
+                    key: crate::body::ASLEEP.into(),
+                    value: serde_json::Value::Null,
+                }]),
+                Visibility::System,
+            )
+            .by(who.clone())
+            .source(Source::Engine);
+            if let Some(l) = &loc {
+                d = d.at(l.clone());
+            }
+            self.write(d, vec![]).await?;
+            let name = name_of(&state, &who);
+            let mut perceptions = vec![PerceptionDraft::full(
+                who.clone(),
+                tn_core::Sense::Proprioception,
+                text.to_owned(),
+            )];
+            for b in crate::perceive::bystanders(&state, &who) {
+                if crate::visibility::sees(&state, &b, &who) {
+                    perceptions.push(PerceptionDraft::full(
+                        b,
+                        tn_core::Sense::Sight,
+                        format!("{name} wakes up."),
+                    ));
+                }
+            }
+            let mut d = EventDraft::new(
+                self.now,
+                EventKind::Outcome {
+                    summary: format!("{name} wakes"),
+                    public_text: format!("{name} wakes up."),
+                    hidden_truth: None,
+                    duration: None,
+                },
+                Visibility::Perceivable,
+            )
+            .by(who.clone())
+            .source(Source::Engine);
+            if let Some(l) = loc {
+                d = d.at(l);
+            }
+            self.write(d, perceptions).await?;
+            out.push(who);
+        }
+        Ok(out)
     }
 
     /// If `who` is on the way through an exit, bring them to its far end.

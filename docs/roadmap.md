@@ -186,6 +186,27 @@ prefetching places near idle characters with spare budget.
 - In-world time travel as a character power (§4.4).
 - External tools and MCP servers for chosen characters (§7.3).
 
+## Phase 6b: Fidelity
+
+Chosen 2026-12-04, in this order:
+
+- Light, time of day and weather: darkness limits sight, weather colours
+  scenes and muffles sound.
+- Bodies wearing down: injury, fatigue, hunger and sleep as lasting
+  conditions the referee sets and the world advances.
+- Positions within a room ("by the door", "behind the bar"): reach,
+  overhearing whispers nearby, concrete hiding places.
+- Beliefs versus truth: what each character believes (lies, rumours,
+  secrets), spreading through gossip, visible to the referee.
+- Relationships: per-pair trust and grudges, updated by events and shown
+  to each mind.
+- Interruptible long actions: a long action or journey cut short when
+  something happens.
+- Offscreen routines: cheap daily schedules for people nobody is watching
+  (ties in with attention-weighted scheduling).
+- A continuity checker: periodically compares recent events with
+  descriptions and facts, and flags or fixes contradictions.
+
 ## Phase 7: Federation
 
 - Signed server identity, character bundles, portal exits, `RemoteMind` (§17).

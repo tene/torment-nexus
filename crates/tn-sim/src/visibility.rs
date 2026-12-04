@@ -1,4 +1,5 @@
-//! Who can see whom (design §6.1): hidden and invisible characters.
+//! Who can see whom (design §6.1): hidden and invisible characters, and
+//! darkness (see [`crate::light`]).
 //!
 //! A character is concealed when they are `hidden` (in a hiding place: speaking
 //! aloud, acting openly or leaving breaks it) or `invisible` (their own prop, or
@@ -78,6 +79,9 @@ pub fn sees(state: &WorldState, observer: &EntityId, subject: &EntityId) -> bool
     };
     if s.kind != EntityKind::Character {
         return true;
+    }
+    if crate::light::dark_to(state, observer, subject) {
+        return false;
     }
     let hidden = is_hidden(s);
     let invisible = is_invisible(state, s);

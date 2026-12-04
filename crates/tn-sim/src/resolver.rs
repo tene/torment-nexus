@@ -1209,6 +1209,16 @@ fn truth_at(state: &WorldState, loc: &EntityId) -> String {
             description(l)
         ));
     }
+    let light = match crate::light::light_at(state, loc) {
+        crate::light::Light::Bright => "bright",
+        crate::light::Light::Dim => "dim",
+        crate::light::Light::Dark => "dark (nobody sees anyone without a light or darkvision)",
+    };
+    let sky = crate::light::sky_line(state, loc);
+    out.insert_str(
+        out.rfind("Contents:").unwrap_or(out.len()),
+        &format!("Light: {light}. {sky}\n"),
+    );
     walk(state, loc, 0, &mut out);
     let concealed = visibility::summary_at(state, loc);
     if !concealed.is_empty() {
@@ -1598,6 +1608,8 @@ impl Resolver {
              - Describe only the actor's own action and its immediate result, and only within duration_seconds. Don't skip ahead in time or narrate what happens afterwards.\n\
              - Never write dialogue: no quoted speech in actor_text, public_text or observers. People speak only through their own say actions.\n\
              - Hiding and invisibility: someone hidden or invisible is unseen by everyone not listed as seeing them. Write public_text as seen by those who can see the actor; give anyone else who would notice something (a door opening by itself, footsteps, a voice) their own observers text without naming the actor, and \"\" for those who notice nothing.              A successful attempt to hide: set_prop hidden=true and revealed_to=[] on the actor (list in revealed_to anyone watching who would still know where they are). Someone spots a hidden or invisible person (a search, a noise, flour on the floor): add the spotter's id to that person's revealed_to, or set hidden=null if everyone can now see them. Magic that turns someone invisible: set_prop invisible=true (null ends it); an item that does it while worn has makes_invisible=true, and one that lets its wearer see the invisible has sees_invisible=true.              A hidden actor's hiding ends when they act openly (attacking, handling things in view, making noise) unless you set stays_hidden.\n\
+             - Light: a place's light prop is \"bright\", \"dim\" or \"dark\"; outdoors the daylight prop follows the clock. In the dark nobody sees anyone who carries no light (lit=true on a lantern or torch; set lit=false when it goes out), unless they have sees_in_dark. Rule what people can do in the dark accordingly: they fumble, can't read, can't tell who is who.\n\
+             - Bodies: characters have injury (0 unhurt, 1 bruised, 2 wounded, 3 badly wounded, 4 dying), hunger (0 fed to 3 starving) and fatigue (0 rested to 3 about to collapse). Weigh them: the hurt, starving and exhausted do worse. When someone is hurt, set_prop injury to the new level and wounds to what the injuries are; a dying person dies (dead=true) or is saved and set to 3. A real meal: hunger=0. Someone who lies down to sleep and can: asleep=true (the world wakes them when rested or disturbed, and makes them less tired). The world clock makes people hungrier and more tired and heals wounds slowly; don't do that yourself.\n\
              - Write people's real names; each observer will read the names of people they don't know as what those people look like. If an outcome lets someone learn the actor's name, list them in introduced_to.\n\
              - The location listing is complete: nobody else is present unless listed, and a portable object exists only if it is listed or you create it now. Any object your outcome hands to someone, sets down or leaves in the scene must be listed or created. You may describe fixed scenery from the place's description.\n\
              {mechanics}\n\

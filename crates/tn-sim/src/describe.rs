@@ -244,7 +244,7 @@ pub fn surroundings(state: &WorldState, who: &EntityId) -> String {
         .and_then(|e| e.container.as_ref())
         .and_then(|c| state.get(c))
         .filter(|c| c.kind == EntityKind::Exit);
-    match on_way {
+    let here = match on_way {
         Some(exit) => {
             let toward = match &exit.target {
                 Some(ExitTarget::Location { id }) => name_of(state, id),
@@ -253,6 +253,10 @@ pub fn surroundings(state: &WorldState, who: &EntityId) -> String {
             format!("You are on your way by {} toward {toward}.", exit.name)
         }
         None => look_around(state, who),
+    };
+    match state.get(who).and_then(crate::body::feeling) {
+        Some(f) => format!("{here}\n{f}"),
+        None => here,
     }
 }
 
@@ -333,7 +337,36 @@ pub fn look_around(state: &WorldState, observer: &EntityId) -> String {
     let Some(loc) = location_of(state, observer) else {
         return "You are nowhere.".into();
     };
-    let mut out = format!("{} [{}]\n{}", loc.name, loc.id, description(loc));
+    let dark = crate::light::too_dark_for(state, observer);
+    let mut out = if dark {
+        format!(
+            "{} [{}]\nIt is too dark to see. You can make out nothing but sounds and the ways out you know of.",
+            loc.name, loc.id
+        )
+    } else {
+        format!("{} [{}]\n{}", loc.name, loc.id, description(loc))
+    };
+    let sky = crate::light::sky_line(state, &loc.id);
+    if !sky.is_empty() {
+        out.push('\n');
+        out.push_str(&sky);
+    }
+    if dark {
+        // Others who are simply unseen in the dark, not hiding, can be heard.
+        let near = characters_at(state, &loc.id)
+            .into_iter()
+            .filter(|c| &c.id != observer)
+            .filter(|c| !crate::visibility::sees(state, observer, &c.id))
+            .filter(|c| {
+                !crate::visibility::is_hidden(c) && !crate::visibility::is_invisible(state, c)
+            })
+            .count();
+        match near {
+            0 => {}
+            1 => out.push_str("\nYou can hear someone else here in the dark."),
+            n => out.push_str(&format!("\nYou can hear {n} others here in the dark.")),
+        }
+    }
     let people: Vec<String> = characters_at(state, &loc.id)
         .into_iter()
         .filter(|c| &c.id != observer && crate::visibility::sees(state, observer, &c.id))
@@ -344,6 +377,12 @@ pub fn look_around(state: &WorldState, observer: &EntityId) -> String {
                 ""
             };
             let label = recognize::label(state, observer, c);
+            let body = crate::body::visible(c);
+            let dead = if dead.is_empty() && !body.is_empty() {
+                format!(" ({})", body.join(", "))
+            } else {
+                dead.to_owned()
+            };
             // A stranger's label is already how they look.
             if recognize::knows(state, observer, &c.id) {
                 format!("{label}{dead}: {}", description(c))
@@ -382,6 +421,8 @@ pub fn look_around(state: &WorldState, observer: &EntityId) -> String {
     }
     let items: Vec<String> = visible_items(state, &loc.id)
         .into_iter()
+        // In the dark only what gives off light shows.
+        .filter(|i| !dark || flag(i, crate::light::LIT))
         .map(|i| format!("{} [{}]", i.name, i.id))
         .collect();
     if !items.is_empty() {
@@ -423,6 +464,16 @@ pub fn glimpse(state: &WorldState, observer: &EntityId, exit: &Entity) -> Option
         return None;
     }
     let place = state.get(id)?;
+    if crate::light::light_at(state, id) == crate::light::Light::Dark
+        && !state
+            .get(observer)
+            .is_some_and(|o| crate::light::sees_in_dark(state, o))
+    {
+        return Some(format!(
+            "Beyond it, {} [{}] lies in darkness.",
+            place.name, place.id
+        ));
+    }
     let mut out = format!("Beyond it you can see {} [{}].", place.name, place.id);
     let people: Vec<String> = characters_at(state, id)
         .into_iter()
