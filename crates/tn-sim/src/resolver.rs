@@ -1019,6 +1019,67 @@ impl Resolver {
         )
     }
 
+    /// When a way out is named so it can't be found ("the stairs" for "the
+    /// stone stairs", a garbled listing line), ask the model which of the ways
+    /// out here was obviously meant. None if the name already works, there
+    /// are no ways out, or none is clearly meant.
+    async fn meant_exit(
+        &self,
+        state: &WorldState,
+        actor: &EntityId,
+        wanted: &str,
+    ) -> Result<Option<EntityId>, SimError> {
+        let Some(loc) = location_of(state, actor) else {
+            return Ok(None);
+        };
+        let exits = crate::describe::exits_at(state, &loc.id);
+        let found = find(state, actor, wanted);
+        if exits.is_empty()
+            || found
+                .as_ref()
+                .is_some_and(|f| exits.iter().any(|e| &e.id == f))
+        {
+            return Ok(None);
+        }
+        let listed: Vec<String> = exits
+            .iter()
+            .map(|e| format!("- {}", crate::describe::exit_label(state, e)))
+            .collect();
+        let ids: Vec<&str> = exits.iter().map(|e| e.id.as_str()).collect();
+        let req = CompletionRequest::new()
+            .system(
+                "A character in a story tried to leave by a way out whose name didn't match anything exactly.                  Decide which of the ways out they obviously meant: a shortened or reworded name, a copied listing                  line, a direction, or the place it leads to. If none is clearly meant, or several could be, answer none.",
+            )
+            .user(format!(
+                "{} tried to leave by: \"{wanted}\"\n\nThe ways out of {}:\n{}\n\nCall pick_exit once.",
+                name_of(state, actor),
+                loc.name,
+                listed.join("\n")
+            ))
+            .tool(ToolDef {
+                name: "pick_exit".into(),
+                description: "The way out they meant, or none.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {"exit": {"type": "string", "enum": ids.iter().copied().chain(["none"]).collect::<Vec<_>>()}},
+                    "required": ["exit"]
+                }),
+            })
+            .max_tokens(300);
+        let out = self.gateway.complete(&self.ctx, &req).await?;
+        let picked = out
+            .response
+            .tool_uses()
+            .find(|(_, n, _)| *n == "pick_exit")
+            .and_then(|(_, _, i)| i.get("exit").and_then(Value::as_str).map(str::to_owned));
+        Ok(picked
+            .and_then(|p| exits.iter().find(|e| e.id.as_str() == p.trim()))
+            .map(|e| {
+                tracing::info!(%wanted, exit = %e.id, "matched a misnamed way out");
+                e.id.clone()
+            }))
+    }
+
     /// Set how freely the referee may add objects (from the world file).
     pub fn with_improvise(mut self, improvise: Improvise) -> Self {
         self.improvise = improvise;
@@ -1041,6 +1102,13 @@ impl Resolver {
         let mut res = Resolution::default();
         let mut pending = Vec::new();
         for s in intents {
+            let mut s = s.clone();
+            if let Intent::Move { exit } = &s.intent
+                && let Some(meant) = self.meant_exit(&work, &s.actor, exit.as_str()).await?
+            {
+                s.intent = Intent::Move { exit: meant };
+            }
+            let s = &s;
             match fast_path_with(&mut work, &s.actor, &s.intent, self.improvise) {
                 Fast::Done(effects, d) => {
                     res.effects.extend(effects);
@@ -1957,6 +2025,87 @@ mod tests {
                 .all(|p| p.observer.as_str() == "mara")
         );
         assert!(!visibility::is_hidden(s.get(&"mara".into()).unwrap()));
+    }
+
+    #[tokio::test]
+    async fn misnamed_ways_out_are_matched() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use tn_llm::mock::MockBackend;
+        use tn_llm::{Gateway, LlmBackend, LlmConfig, MemorySink};
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = asked.clone();
+        let mock = Arc::new(MockBackend::with_handler("mock", move |req| {
+            let tools: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
+            assert_eq!(tools, ["pick_exit"]);
+            let text = format!("{:?}", req.messages);
+            assert!(
+                text.contains("the path up to the shrine (north), to "),
+                "{text}"
+            );
+            seen.lock().unwrap().push(text.clone());
+            let pick = if text.contains("Sister Ada") {
+                "square_shrine"
+            } else {
+                "none"
+            };
+            Ok(MockBackend::tool_call("pick_exit", json!({"exit": pick})))
+        }));
+        let cfg: LlmConfig = toml::from_str(
+            "[backends.mock]\ntype = \"openai_compatible\"\nbase_url = \"http://unused/v1\"\n\
+             [models.m]\nbackend = \"mock\"\nmodel = \"mock\"\nprice_per_mtok = { input = 0.0, output = 0.0 }\n\
+             [roles]\nresolver = \"m\"\n[budget]\ndaily_usd = 1.0\nmonthly_usd = 1.0\n",
+        )
+        .unwrap();
+        let mut backends: HashMap<String, Arc<dyn LlmBackend>> = HashMap::new();
+        backends.insert("mock".into(), mock);
+        let gw = Arc::new(
+            Gateway::with_backends(&cfg, backends, Arc::new(MemorySink::default()))
+                .await
+                .unwrap(),
+        );
+        let r = Resolver::new(gw, String::new(), String::new(), CallContext::default());
+        let s = world();
+        let go = |exit: &str| {
+            let r = &r;
+            let s = &s;
+            let intent = Intent::Move { exit: exit.into() };
+            async move {
+                let res = r
+                    .resolve(
+                        s,
+                        &"square".into(),
+                        WorldTime(0),
+                        &[Submitted {
+                            actor: "mara".into(),
+                            intent,
+                        }],
+                        &[],
+                        &[],
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                match &res.effects[0].kind {
+                    EventKind::Outcome { summary, .. } => summary.clone(),
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+        // A whole listing line, id and all: no model needed.
+        let line = go("the tavern door (east), to The Rusty Flagon [square_tavern]").await;
+        assert!(line.contains("sets off by the tavern door"), "{line}");
+        assert!(asked.lock().unwrap().is_empty());
+        // Something only a reader could match.
+        let meant = go("the way to Sister Ada").await;
+        assert!(
+            meant.contains("sets off by the path up to the shrine"),
+            "{meant}"
+        );
+        // Nothing fits: it still fails.
+        let none = go("the moon").await;
+        assert!(none.contains("no way out called"), "{none}");
+        assert_eq!(asked.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
