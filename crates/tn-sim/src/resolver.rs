@@ -713,6 +713,9 @@ struct Redescribe {
 /// or what it is and what it does ("obeys voice commands from the crew").
 pub const LISTENS: &str = "listens";
 
+/// Marks an attempt that is only words something listening heard.
+const HEARD: &str = " (heard by ";
+
 /// The addressee that means the world itself.
 pub const WORLD: &str = "world";
 
@@ -736,6 +739,12 @@ pub fn listeners(
     let loc = state.location_of(speaker)?;
     let addressed = to.map(str::trim).filter(|t| !t.is_empty());
     let mut heard = Vec::new();
+    // Words to someone here are conversation: only what they're said to
+    // hears them as a command.
+    let to_person = addressed
+        .and_then(|t| find(state, speaker, t))
+        .and_then(|id| state.get(&id))
+        .is_some_and(|e| e.kind == EntityKind::Character);
     if let Some(t) = addressed {
         let bare = t.trim_start_matches("the ").to_lowercase();
         if bare == WORLD || bare == "system" {
@@ -753,7 +762,7 @@ pub fn listeners(
             );
         }
     }
-    if volume != Volume::Whisper {
+    if volume != Volume::Whisper && !to_person {
         if !world.is_empty() && heard.is_empty() {
             heard.push(world.to_owned());
         }
@@ -1650,7 +1659,7 @@ impl Resolver {
                             actor: s.actor.clone(),
                             intent: Intent::Act {
                                 description: format!(
-                                    "say{}: \"{text}\" (heard by {who}. Rule only how they respond, if at all; the words themselves were already heard. If nothing responds, leave actor_text and public_text empty.)",
+                                    "say{}: \"{text}\"{HEARD}{who}. Rule only how they respond, if at all; the words themselves were already heard. If nothing responds, leave actor_text and public_text empty.)",
                                     to.as_ref()
                                         .map(|t| format!(" to {t}"))
                                         .unwrap_or_default()
@@ -2210,7 +2219,11 @@ impl Resolver {
             req.messages.push(Message::tool_results(results));
         }
         // The referee could not produce a usable ruling: nothing happens.
-        for s in pending {
+        // Words only something listening heard just go unanswered.
+        for s in pending.iter().filter(|s| {
+            !matches!(&s.intent, Intent::Act { description }
+                if description.starts_with("say") && description.contains(HEARD))
+        }) {
             res.effects.push(failure(
                 &s.actor,
                 "You try, but nothing comes of it.",
@@ -2237,6 +2250,17 @@ impl Resolver {
             let Some(o) = ruling.outcomes.iter().find(|o| o.actor == s.actor.as_str()) else {
                 return Err(format!("no outcome for actor {}", s.actor));
             };
+            // Words nothing answered leave no trace beyond the speech itself.
+            let heard = matches!(&s.intent, Intent::Act { description }
+                if description.starts_with("say") && description.contains(HEARD));
+            if heard
+                && o.actor_text.trim().is_empty()
+                && o.public_text.trim().is_empty()
+                && o.observers.values().all(|v| v.trim().is_empty())
+                && o.state_changes.is_empty()
+            {
+                continue;
+            }
             let changes = sanitize_creates(
                 &o.state_changes,
                 &next,
@@ -2293,12 +2317,22 @@ impl Resolver {
                 &overrides,
             );
             let d = WorldDuration::secs(o.duration_seconds.clamp(1, 4 * 3600));
-            let summary = format!(
-                "{} ({}): {}",
-                Self::describe_intent(&before, s, false),
-                o.result,
-                o.actor_text
-            );
+            let summary = if heard {
+                format!(
+                    "What listens answers {} [{}] ({}): {}",
+                    name_of(&before, &s.actor),
+                    s.actor,
+                    o.result,
+                    o.actor_text
+                )
+            } else {
+                format!(
+                    "{} ({}): {}",
+                    Self::describe_intent(&before, s, false),
+                    o.result,
+                    o.actor_text
+                )
+            };
             effects.push(Effect {
                 actor: s.actor.clone(),
                 ops,
