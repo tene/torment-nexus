@@ -118,6 +118,7 @@ summary keeps new places consistent with the old.
 | `region` | The id of the region it belongs to. |
 | `x`, `y` | Optional position in metres east and north. Places without them are laid out from their exits' directions and travel times, so they are rarely needed. |
 | `outdoors` | `true` for a place under the open sky: bright by day (07:00 to 19:00), dim at twilight, dark at night, and showing the weather. |
+| `spots` | Named spots within the place, as phrases: `["at the bar", "by the hearth", "in the corner booth"]`. People, items and exits can have a `spot` prop saying where they are. To touch, grab, strike or hand something to someone you must be at their spot (the `approach` action moves you; taking or giving something crosses over by itself), and someone at the same spot as a whisperer catches the words. An exit's `spot` is where people arrive through it. Leave it out where it doesn't matter. |
 | `light` | `"bright"`, `"dim"` or `"dark"` at every hour: a windowless cellar or cave is `"dark"`. Leave it out for a lit indoor place. |
 | `props` | Optional table of extra properties. |
 

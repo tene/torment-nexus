@@ -18,6 +18,7 @@ pub mod loops;
 pub mod memory;
 pub mod mind;
 pub mod perceive;
+pub mod positions;
 pub mod recognize;
 pub mod resolver;
 pub mod timetravel;

@@ -81,6 +81,11 @@ pub fn done(intent: &Intent) -> Option<Done> {
             format!("tried to take {item}"),
             false,
         ),
+        Intent::Approach { to } => (
+            format!("approach:{}", norm(to)),
+            format!("moved over to {to}"),
+            false,
+        ),
         Intent::Move { exit } => (
             format!("move:{}", id(exit)),
             format!("tried to leave by {exit}"),

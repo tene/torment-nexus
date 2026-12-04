@@ -535,6 +535,9 @@ pub struct LocationDef {
     /// "dark". Unset: bright indoors, by the sky outdoors.
     #[serde(default)]
     pub light: Option<String>,
+    /// Named spots within it: `["at the bar", "by the hearth"]`.
+    #[serde(default)]
+    pub spots: Vec<String>,
     #[serde(default)]
     pub props: toml::Table,
 }
@@ -1438,6 +1441,9 @@ impl WorldFile {
             }
             if let Some(light) = &l.light {
                 props.insert("light".into(), json!(light.trim().to_lowercase()));
+            }
+            if !l.spots.is_empty() {
+                props.insert("spots".into(), json!(l.spots));
             }
             if let Some((x, y)) = positions.get(&EntityId::from(l.id.as_str())) {
                 props.insert("x".into(), json!((x * 10.0).round() / 10.0));

@@ -2709,6 +2709,10 @@ impl Engine {
             entity: who.clone(),
             container: dest.clone(),
         }];
+        // They come in where the way opens, if it says.
+        if let Some(spot) = crate::positions::arrival_spot(&state, &dest, exit.container.as_ref()) {
+            ops.push(crate::positions::put(who, Some(&spot)));
+        }
         // Coming out of a hidden way shows it, from this side, to the
         // traveller and to whoever sees them emerge.
         if let Some(origin) = exit.container.as_ref() {

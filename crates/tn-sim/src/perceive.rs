@@ -225,6 +225,16 @@ pub fn speech(
             continue;
         }
         let p = match volume {
+            // Close enough to catch the words.
+            Volume::Whisper if !is_target && crate::positions::near(state, &b, speaker) => draft(
+                &b,
+                Sense::Sound,
+                Fidelity::Partial,
+                format!(
+                    "Standing close by, you catch {who} whispering{}: \"{text}\"",
+                    target.as_deref().map(to_you).unwrap_or_default()
+                ),
+            ),
             Volume::Whisper if !is_target => draft(
                 &b,
                 Sense::Sight,
@@ -619,6 +629,48 @@ mod tests {
         }])
         .unwrap();
         assert!(watchers(&s, &"forest".into()).is_empty());
+    }
+
+    #[test]
+    fn whispers_are_caught_close_by() {
+        let mut s = world(); // tobin and hollis in the tavern
+        let spot = |who: &str, at: &str| StateOp::SetProp {
+            entity: who.into(),
+            key: "spot".into(),
+            value: serde_json::json!(at),
+        };
+        s.apply_all(&[
+            StateOp::MoveTo {
+                entity: "wren".into(),
+                container: "tavern".into(),
+            },
+            spot("tobin", "at the bar"),
+            spot("hollis", "at the bar"),
+        ])
+        .unwrap();
+        let w = speech(
+            &s,
+            &"tobin".into(),
+            "Not here.",
+            Volume::Whisper,
+            Some(&"hollis".into()),
+        );
+        assert_eq!(
+            texts(&w, "wren"),
+            ["Tobin Hale whispers something to Hollis."]
+        );
+        s.apply_all(&[spot("wren", "at the bar")]).unwrap();
+        let w = speech(
+            &s,
+            &"tobin".into(),
+            "Not here.",
+            Volume::Whisper,
+            Some(&"hollis".into()),
+        );
+        assert_eq!(
+            texts(&w, "wren"),
+            ["Standing close by, you catch Tobin Hale whispering to Hollis: \"Not here.\""]
+        );
     }
 
     #[test]

@@ -383,11 +383,12 @@ pub fn look_around(state: &WorldState, observer: &EntityId) -> String {
             } else {
                 dead.to_owned()
             };
+            let at = crate::positions::suffix(c);
             // A stranger's label is already how they look.
             if recognize::knows(state, observer, &c.id) {
-                format!("{label}{dead}: {}", description(c))
+                format!("{label}{dead}{at}: {}", description(c))
             } else {
-                format!("{label}{dead}")
+                format!("{label}{dead}{at}")
             }
         })
         .collect();
@@ -423,7 +424,7 @@ pub fn look_around(state: &WorldState, observer: &EntityId) -> String {
         .into_iter()
         // In the dark only what gives off light shows.
         .filter(|i| !dark || flag(i, crate::light::LIT))
-        .map(|i| format!("{} [{}]", i.name, i.id))
+        .map(|i| format!("{} [{}]{}", i.name, i.id, crate::positions::suffix(i)))
         .collect();
     if !items.is_empty() {
         out.push_str("\nYou notice: ");
@@ -431,8 +432,23 @@ pub fn look_around(state: &WorldState, observer: &EntityId) -> String {
     }
     let exits: Vec<String> = visible_exits(state, &loc.id, observer)
         .into_iter()
-        .map(|e| exit_label(state, e))
+        .map(|e| format!("{}{}", exit_label(state, e), crate::positions::suffix(e)))
         .collect();
+    let spots = crate::positions::spots_at(state, &loc.id);
+    if !spots.is_empty()
+        || state
+            .get(observer)
+            .and_then(crate::positions::spot_of)
+            .is_some()
+    {
+        match state.get(observer).and_then(crate::positions::spot_of) {
+            Some(s) => out.push_str(&format!("\nYou are {s}.")),
+            None => out.push_str("\nYou stand nowhere in particular."),
+        }
+        if !spots.is_empty() {
+            out.push_str(&format!(" Spots here: {}.", spots.join("; ")));
+        }
+    }
     if !exits.is_empty() {
         out.push_str("\nWays out:\n- ");
         out.push_str(&exits.join("\n- "));

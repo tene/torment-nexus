@@ -80,6 +80,7 @@ fn intent_text(i: &Intent, n: &Names) -> String {
         },
         Intent::Act { description } => format!("act: {description}"),
         Intent::Move { exit } => format!("go by {exit}"),
+        Intent::Approach { to } => format!("move over to {to}"),
         Intent::Take { item } => format!("take {item}"),
         Intent::Drop { item } => format!("drop {item}"),
         Intent::Give { item, to } => format!("give {item} to {to}"),
