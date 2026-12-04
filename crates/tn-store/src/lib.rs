@@ -283,6 +283,45 @@ impl Store {
             .collect()
     }
 
+    /// Delete a world with every branch, event, perception, snapshot and
+    /// render in it. The record of LLM calls (and so the budget) is kept, and a
+    /// draft it was imported from goes back to being a draft.
+    pub async fn delete_world(&self, world: WorldId) -> Result<()> {
+        let _guard = self.inner.write.lock().await;
+        let branches = self.branches(world).await?;
+        let mut tx = self.pool().begin().await?;
+        for table in [
+            "perceptions",
+            "event_audience",
+            "events",
+            "snapshots",
+            "renders",
+        ] {
+            sqlx::query(&format!(
+                "DELETE FROM {table} WHERE branch IN (SELECT id FROM branches WHERE world = ?)"
+            ))
+            .bind(world.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        for q in [
+            "DELETE FROM branches WHERE world = ?",
+            "UPDATE world_drafts SET world = NULL WHERE world = ?",
+            "DELETE FROM worlds WHERE id = ?",
+        ] {
+            sqlx::query(q)
+                .bind(world.to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        let mut heads = self.inner.heads.lock().unwrap();
+        for b in branches {
+            heads.remove(&b.id);
+        }
+        Ok(())
+    }
+
     async fn insert_branch(&self, b: &Branch) -> Result<()> {
         sqlx::query(
             "INSERT INTO branches (id, world, parent, fork_seq, label, paused, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",

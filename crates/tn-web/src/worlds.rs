@@ -183,6 +183,64 @@ pub(crate) fn routes() -> Router<App> {
         .route("/new", get(new_page).post(create))
         .route("/drafts", get(drafts_page))
         .route("/draft/{id}", get(draft_page).post(draft_action))
+        .route("/w/{world}/delete", post(delete_world))
+}
+
+/// The button on the worlds list that deletes one, after asking.
+pub(crate) fn delete_button(w: &tn_core::World) -> String {
+    format!(
+        "<form method=post action='/w/{}/delete'><button class=danger data-name='{}' \
+         onclick=\"return confirm('Delete ' + this.dataset.name + ' and all its branches? This can\\'t be undone.')\">\
+         Delete world</button></form>",
+        w.id,
+        esc(&w.name)
+    )
+}
+
+async fn delete_world(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(world): Path<String>,
+) -> WebResult<Response> {
+    if let Err(r) = app.gate(&headers, "/") {
+        return Ok(r);
+    }
+    let id: tn_core::WorldId = world.parse().map_err(|_| "not a world id".to_owned())?;
+    let branches = app.store.branches(id).await?;
+    // A run still going would write into the deleted world: pause it first.
+    let running: Vec<String> = {
+        let runs = app.runs.lock().unwrap();
+        branches
+            .iter()
+            .filter(|b| runs.get(&b.id).is_some_and(|r| r.ended.is_none()))
+            .map(|b| b.label.clone())
+            .collect()
+    };
+    if !running.is_empty() {
+        for b in &branches {
+            crate::runs::stop(&app, b.id);
+        }
+        return Ok((
+            StatusCode::CONFLICT,
+            page(
+                "Still running",
+                &format!(
+                    "<h1>Still running</h1><p>This world has a run going on {}. I've asked it to pause after \
+                     its current beat; delete the world again once it has stopped.</p><p><a href='/'>Back to worlds</a></p>",
+                    esc(&running.join(", "))
+                ),
+            ),
+        )
+            .into_response());
+    }
+    app.store.delete_world(id).await?;
+    {
+        let mut runs = app.runs.lock().unwrap();
+        for b in &branches {
+            runs.remove(&b.id);
+        }
+    }
+    Ok(Redirect::to("/").into_response())
 }
 
 #[derive(Deserialize)]

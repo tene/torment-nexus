@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
@@ -147,6 +147,9 @@ label { display:block; font:600 14px system-ui, sans-serif; margin:14px 0 4px; }
 .row input.n.w { flex-basis:14em; width:14em; }
 form.setting { border-top:1px solid var(--line); padding-top:8px; margin:8px 0; }
 label.inline { display:inline; font-weight:normal; margin:0; }
+.worldhead { display:flex; gap:12px; align-items:baseline; justify-content:space-between; }
+.worldhead form { margin:0; }
+button.danger { color:var(--hidden); font-size:13px; }
 .tree ul { margin:4px 0; padding-left:20px; }
 #working { display:none; font:14px system-ui, sans-serif; color:var(--muted); }
 @media (max-width: 640px) { .log td.t, .log td.k { display:none; } }
@@ -161,17 +164,24 @@ fn page(title: &str, body: &str) -> Html<String> {
     ))
 }
 
-async fn index(State(store): State<Store>) -> WebResult<Html<String>> {
+async fn index(State(app): State<App>, headers: HeaderMap) -> WebResult<Html<String>> {
+    let store = &app.store;
+    let signed_in = app.signed_in(&headers);
     let mut body = String::from("<h1>Worlds</h1>");
     let worlds = store.worlds().await?;
     if worlds.is_empty() {
         body.push_str("<p class=muted>No worlds yet. <a href='/new'>Generate one</a>, or import one with <code>tn import worlds/amulet.toml</code>.</p>");
     }
     for w in worlds {
+        let delete = if signed_in {
+            worlds::delete_button(&w)
+        } else {
+            String::new()
+        };
         body.push_str(&format!(
-            "<h2>{}</h2><div class=tree>{}</div>",
+            "<div class=worldhead><h2>{}</h2>{delete}</div><div class=tree>{}</div>",
             esc(&w.name),
-            branches::tree(&store, w.id).await?
+            branches::tree(store, w.id).await?
         ));
     }
     Ok(page("Worlds", &body))

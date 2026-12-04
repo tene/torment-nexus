@@ -95,6 +95,8 @@ pub enum Edit {
         cache_read: Option<f64>,
         max_output_tokens: u32,
         effort: Option<String>,
+        /// Overrides the backend's timeout; `None` removes it.
+        timeout_secs: Option<u64>,
     },
     RemoveProfile(String),
     /// Add or change a backend. `kind` is `anthropic` or `openai_compatible`.
@@ -104,6 +106,8 @@ pub enum Edit {
         base_url: Option<String>,
         api_key_env: Option<String>,
         max_concurrency: usize,
+        /// `None` removes it, for the default.
+        timeout_secs: Option<u64>,
     },
     RemoveBackend(String),
     Budget {
@@ -173,6 +177,7 @@ pub fn apply(text: &str, edits: &[Edit]) -> Result<(String, TormentConfig)> {
                 cache_read,
                 max_output_tokens,
                 effort,
+                timeout_secs,
             } => {
                 valid_name("Profile", name)?;
                 let models = table(root, "models")?;
@@ -198,6 +203,7 @@ pub fn apply(text: &str, edits: &[Edit]) -> Result<(String, TormentConfig)> {
                 t["price_per_mtok"] = toml_edit::value(price);
                 t["max_output_tokens"] = toml_edit::value(i64::from(*max_output_tokens));
                 set_opt(t, "effort", effort.as_deref().filter(|e| !e.is_empty()));
+                set_opt(t, "timeout_secs", timeout_secs.map(|s| s as i64));
             }
             Edit::RemoveProfile(name) => {
                 table(root, "models")?.remove(name);
@@ -208,6 +214,7 @@ pub fn apply(text: &str, edits: &[Edit]) -> Result<(String, TormentConfig)> {
                 base_url,
                 api_key_env,
                 max_concurrency,
+                timeout_secs,
             } => {
                 valid_name("Backend", name)?;
                 if kind != "anthropic" && kind != "openai_compatible" {
@@ -224,6 +231,7 @@ pub fn apply(text: &str, edits: &[Edit]) -> Result<(String, TormentConfig)> {
                     api_key_env.as_deref().filter(|k| !k.is_empty()),
                 );
                 t["max_concurrency"] = toml_edit::value(*max_concurrency as i64);
+                set_opt(t, "timeout_secs", timeout_secs.map(|s| s as i64));
             }
             Edit::RemoveBackend(name) => {
                 table(root, "backends")?.remove(name);
@@ -272,6 +280,7 @@ mod tests {
                     base_url: Some("https://openrouter.ai/api/v1".into()),
                     api_key_env: Some("OPENROUTER_API_KEY".into()),
                     max_concurrency: 2,
+                    timeout_secs: None,
                 },
                 Edit::Profile {
                     name: "qwen".into(),
@@ -282,6 +291,7 @@ mod tests {
                     cache_read: None,
                     max_output_tokens: 4000,
                     effort: None,
+                    timeout_secs: Some(3600),
                 },
                 Edit::Role {
                     role: "player".into(),
@@ -307,6 +317,8 @@ mod tests {
         assert!(!cfg.llm.roles.contains_key("ask"));
         assert_eq!(cfg.llm.models["qwen"].price.output, 0.6);
         assert_eq!(cfg.llm.backends["openrouter"].max_concurrency, 2);
+        assert_eq!(cfg.llm.backends["openrouter"].timeout_secs, 1800);
+        assert_eq!(cfg.llm.models["qwen"].timeout_secs, Some(3600));
         assert_eq!(cfg.llm.budget.daily_usd, 5.0);
         // The rest is untouched.
         assert_eq!(cfg.llm.models["strong"].effort.as_deref(), Some("medium"));

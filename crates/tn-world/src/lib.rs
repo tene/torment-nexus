@@ -814,7 +814,8 @@ fn to_json(t: &toml::Table) -> Props {
 
 impl WorldFile {
     pub fn parse(text: &str) -> Result<Self, WorldError> {
-        let wf: WorldFile = toml::from_str(text)?;
+        let mut wf: WorldFile = toml::from_str(text)?;
+        wf.tidy();
         wf.validate()?;
         Ok(wf)
     }
@@ -832,8 +833,105 @@ impl WorldFile {
                 .map_err(|e| WorldError::Invalid(format!("catalog {c}: {e}")))?;
             wf.catalog.extend(file.entries);
         }
+        wf.tidy();
         wf.validate()?;
         Ok(wf)
+    }
+
+    /// Say which part of the file a failed op came from, and what to fix.
+    fn explain(&self, op: &StateOp, e: &tn_core::StateError) -> String {
+        let kind_of = |id: &str| {
+            if self.items.iter().any(|i| i.id == id) {
+                "item"
+            } else if self.characters.iter().any(|c| c.id == id) {
+                "character"
+            } else if self.locations.iter().any(|l| l.id == id) {
+                "location"
+            } else if self.regions.iter().any(|r| r.id == id) {
+                "region"
+            } else {
+                "entity"
+            }
+        };
+        let missing = match e {
+            tn_core::StateError::Missing(m) => Some(m.as_str().to_owned()),
+            _ => None,
+        };
+        let named = |m: &str| {
+            if m.is_empty() {
+                "an empty id \"\"".to_owned()
+            } else {
+                format!("{m:?}, which doesn't exist")
+            }
+        };
+        match (op, &missing) {
+            (
+                StateOp::Create {
+                    id,
+                    container: Some(c),
+                    ..
+                },
+                Some(m),
+            ) if c.as_str() == m => {
+                let what = kind_of(id.as_str());
+                format!(
+                    "{what} {id}: `in` names {} (list an item after the item or character that holds it)",
+                    named(m)
+                )
+            }
+            (StateOp::Link { exit, to, .. }, Some(m)) => {
+                let base = exit
+                    .as_str()
+                    .strip_suffix("_back")
+                    .filter(|b| self.exits.iter().any(|x| x.id == *b));
+                match (base, to) {
+                    (Some(b), _) => {
+                        format!("exit {b}: `back` leads to `from`, which names {}", named(m))
+                    }
+                    (None, ExitTarget::Location { id }) if id.as_str() == m => {
+                        format!(
+                            "exit {exit}: `to` names {} (leave `to` out for an unexplored exit with a `hint`)",
+                            named(m)
+                        )
+                    }
+                    _ => format!("exit {exit}: `from` names {}", named(m)),
+                }
+            }
+            (StateOp::Create { id, .. }, _)
+            | (StateOp::SetProp { entity: id, .. }, _)
+            | (StateOp::MoveTo { entity: id, .. }, _)
+            | (StateOp::Rename { entity: id, .. }, _)
+            | (StateOp::Destroy { entity: id }, _) => {
+                format!("{} {id}: {e}", kind_of(id.as_str()))
+            }
+            (StateOp::Equip { character, .. }, _) | (StateOp::Unequip { character, .. }, _) => {
+                format!("character {character}: {e}")
+            }
+            (StateOp::Link { exit, .. }, None) => format!("exit {exit}: {e}"),
+        }
+    }
+
+    /// Treat optional references written as empty strings (`to = ""`, as
+    /// generated files sometimes have) as left out.
+    fn tidy(&mut self) {
+        fn none_if_blank(v: &mut Option<String>) {
+            if v.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                *v = None;
+            }
+        }
+        for r in &mut self.regions {
+            none_if_blank(&mut r.parent);
+        }
+        for l in &mut self.locations {
+            none_if_blank(&mut l.region);
+        }
+        for e in &mut self.exits {
+            none_if_blank(&mut e.to);
+            none_if_blank(&mut e.hint);
+            none_if_blank(&mut e.back);
+            none_if_blank(&mut e.back_direction);
+            none_if_blank(&mut e.direction);
+        }
     }
 
     pub fn start_time(&self) -> WorldTime {
@@ -921,11 +1019,10 @@ impl WorldFile {
         }
         // Folding the ops checks every reference and containment.
         let mut state = WorldState::new();
-        state.apply_all(&self.to_ops()).map_err(|(i, e)| {
-            WorldError::Invalid(format!(
-                "entity #{i}: {e} (items must be listed after their containers)"
-            ))
-        })?;
+        let ops = self.to_ops();
+        state
+            .apply_all(&ops)
+            .map_err(|(i, e)| WorldError::Invalid(self.explain(&ops[i], &e)))?;
         for f in &self.factions {
             add(&f.id)?;
         }
@@ -1497,6 +1594,50 @@ mod tests {
     use super::*;
 
     const AMULET: &str = include_str!("../../../worlds/amulet.toml");
+
+    const SMALL: &str = r#"
+[world]
+name = "Small"
+
+[[location]]
+id = "yard"
+name = "The Yard"
+description = "A yard."
+
+[[exit]]
+id = "lane"
+from = "yard"
+name = "the lane"
+"#;
+
+    fn err(text: &str) -> String {
+        WorldFile::parse(text).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn empty_to_means_unexplored_and_errors_name_the_entry() {
+        // `to = ""` beside a hint is an unexplored exit, as if `to` were left out.
+        let wf = WorldFile::parse(&format!("{SMALL}to = \"\"\nhint = \"a muddy lane\"\n")).unwrap();
+        assert_eq!(wf.exits[0].to, None);
+
+        let e = err(&format!("{SMALL}to = \"barn\"\n"));
+        assert!(
+            e.contains("exit lane: `to` names \"barn\", which doesn't exist"),
+            "{e}"
+        );
+        let e = err(&format!(
+            "{SMALL}to = \"yard\"\n\n[[item]]\nid = \"pail\"\nname = \"a pail\"\ndescription = \"x\"\nin = \"shed\"\n"
+        ));
+        assert!(
+            e.contains("item pail: `in` names \"shed\", which doesn't exist"),
+            "{e}"
+        );
+        let e = err(&format!(
+            "{SMALL}to = \"yard\"\n\n[[character]]\nid = \"bo\"\nname = \"Bo\"\nin = \"loft\"\ndescription = \"x\"\n"
+        ));
+        assert!(e.contains("character bo: `in` names \"loft\""), "{e}");
+        assert!(!e.contains('#'), "{e}");
+    }
 
     #[test]
     fn catalogs_load_from_files_and_feed_choices() {

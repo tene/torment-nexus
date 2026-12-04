@@ -248,6 +248,36 @@ async fn client_errors_are_logged_not_retried() {
 }
 
 #[tokio::test]
+async fn a_profile_timeout_gives_up_once_without_retrying() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({}))
+                .set_delay(Duration::from_secs(3)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut cfg = config("http://unused", &server.uri());
+    cfg.models.get_mut("local").unwrap().timeout_secs = Some(1);
+    let sink = Arc::new(MemorySink::default());
+    let mut gw = Gateway::from_config(&cfg, sink.clone()).await.unwrap();
+    fast_retries(&mut gw);
+    let err = gw
+        .complete(
+            &CallContext::role("location"),
+            &CompletionRequest::new().user("hi"),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LlmError::Timeout { .. }), "{err}");
+    assert!(err.to_string().contains("timeout_secs"));
+    assert_eq!(sink.calls.lock().unwrap()[0].attempts, 1);
+}
+
+#[tokio::test]
 async fn past_spend_counts_after_restart_and_profile_override() {
     let mut cfg = config("http://unused", "http://unused");
     cfg.budget.daily_usd = 0.04;

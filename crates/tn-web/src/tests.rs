@@ -299,6 +299,36 @@ description = "An old keeper."
         // A bad cap is refused.
         let (status, _, _) = send(&app, form(&format!("{log}/run"), &cookie, "max_usd=lots")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Deleting the world: only signed in, and not while a run is going.
+        let delete = format!("/w/{}/delete", b.world);
+        let (_, index) = get_text(&app, "/").await;
+        assert!(index.contains("Storm Island") && !index.contains(&delete));
+        let (status, _, _) = send(&app, form(&delete, "", "")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(store.worlds().await.unwrap().len(), 1);
+        send(
+            &app,
+            form(&format!("{log}/run"), &cookie, "max_usd=1&max_beats="),
+        )
+        .await;
+        wait_for(&app, &cookie, &log, "<b>Running</b>").await;
+        let (status, _, page) = send(&app, form(&delete, &cookie, "")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{page}");
+        wait_for(&app, &cookie, &log, "Stopped: paused").await;
+        wait_for(&app, &cookie, "/", &delete).await;
+        let (status, _, _) = send(&app, form(&delete, &cookie, "")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(store.worlds().await.unwrap().is_empty());
+        let (_, _, index) = send(
+            &app,
+            Request::get("/")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert!(!index.contains("Storm Island"), "{index}");
     }
 
     #[tokio::test]

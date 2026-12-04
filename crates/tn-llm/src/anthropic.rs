@@ -210,6 +210,9 @@ impl LlmBackend for AnthropicBackend {
         if profile.fallbacks.is_some() {
             http = http.header("anthropic-beta", FALLBACK_BETA);
         }
+        if let Some(t) = profile.timeout() {
+            http = http.timeout(t);
+        }
         let v = post_json(&self.name, http, &body).await?;
         parse_response(&self.name, &v)
     }
@@ -229,6 +232,7 @@ mod tests {
             max_output_tokens: 1000,
             effort: Some("medium".into()),
             fallbacks: None,
+            timeout_secs: None,
         }
     }
 

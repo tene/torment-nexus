@@ -176,10 +176,19 @@ pub(crate) async fn post_json(
     req: reqwest::RequestBuilder,
     body: &Value,
 ) -> Result<Value, LlmError> {
-    let resp = req.json(body).send().await.map_err(|e| LlmError::Network {
-        backend: backend.to_owned(),
-        message: e.to_string(),
-    })?;
+    let failed = |e: reqwest::Error| {
+        if e.is_timeout() {
+            LlmError::Timeout {
+                backend: backend.to_owned(),
+            }
+        } else {
+            LlmError::Network {
+                backend: backend.to_owned(),
+                message: e.to_string(),
+            }
+        }
+    };
+    let resp = req.json(body).send().await.map_err(failed)?;
     let status = resp.status();
     let retry_after = resp
         .headers()
@@ -187,10 +196,7 @@ pub(crate) async fn post_json(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<f64>().ok())
         .map(Duration::from_secs_f64);
-    let text = resp.text().await.map_err(|e| LlmError::Network {
-        backend: backend.to_owned(),
-        message: e.to_string(),
-    })?;
+    let text = resp.text().await.map_err(failed)?;
     if !status.is_success() {
         return Err(LlmError::Http {
             backend: backend.to_owned(),
