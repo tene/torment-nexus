@@ -353,7 +353,10 @@ pub fn intent_from_tool(name: &str, input: &Value) -> Result<Intent, String> {
             },
         },
         "look" => Intent::Look {
-            at: arg(input, "at").map(EntityId::from),
+            // Models sometimes write "null" or "around" for looking around.
+            at: arg(input, "at")
+                .filter(|a| !crate::loops::is_nothing(a))
+                .map(EntityId::from),
         },
         "move" => Intent::Move {
             exit: need("exit")?,
@@ -463,6 +466,8 @@ pub struct LlmMind {
     gateway: Arc<Gateway>,
     ctx: CallContext,
     config: MindConfig,
+    /// The actions committed to so far, newest last, to catch loops.
+    history: std::sync::Mutex<Vec<crate::loops::Done>>,
 }
 
 impl LlmMind {
@@ -476,7 +481,20 @@ impl LlmMind {
                 ..ctx
             },
             config,
+            history: Default::default(),
         }
+    }
+
+    /// Remember a committed action, keeping the last few.
+    fn commit(&self, intent: &Intent) {
+        let mut h = self.history.lock().unwrap();
+        match crate::loops::done(intent) {
+            Some(d) => h.push(d),
+            // Waiting breaks a streak.
+            None => h.clear(),
+        }
+        let excess = h.len().saturating_sub(12);
+        h.drain(..excess);
     }
 
     async fn system_prompt(&self, p: &Perspective) -> Result<String, SimError> {
@@ -771,8 +789,24 @@ impl Mind for LlmMind {
             }
             None => String::new(),
         };
+        // Stuck doing the same thing while nothing else happens?
+        let quiet = turn.last_seen > 0 && p.others_perceived(turn.last_seen).await? == 0;
+        if !quiet {
+            self.history.lock().unwrap().clear();
+        }
+        let stuck: Option<(crate::loops::Done, usize)> = {
+            let h = self.history.lock().unwrap();
+            crate::loops::streak(&h)
+                .filter(|(d, n)| crate::loops::stuck(d, *n))
+                .map(|(d, n)| (d.clone(), n))
+        };
+        let reminder = stuck
+            .as_ref()
+            .map(|(d, n)| crate::loops::reminder(d, *n))
+            .unwrap_or_default();
+        let mut refused = false;
         let user = format!(
-            "What you remember, oldest first:\n{}\n\nYou are carrying: {}.{channels}{progress}\n\nIt is now {} ({}). What do you do next?",
+            "What you remember, oldest first:\n{}\n\nYou are carrying: {}.{channels}{progress}{reminder}\n\nIt is now {} ({}). What do you do next?",
             if transcript.is_empty() {
                 "(nothing yet)".into()
             } else {
@@ -916,6 +950,29 @@ impl Mind for LlmMind {
                         Ok(intent)
                     }) {
                         Ok(intent) => {
+                            let again = stuck.as_ref().is_some_and(|(d, _)| {
+                                crate::loops::done(&intent).is_some_and(|x| x.key == d.key)
+                            });
+                            let intent = match (&stuck, again) {
+                                // Told no once: try again this turn.
+                                (Some((d, _)), true) if !refused => {
+                                    refused = true;
+                                    results.push(ContentBlock::ToolResult {
+                                        tool_use_id: id,
+                                        content: crate::loops::refusal(d),
+                                        is_error: true,
+                                    });
+                                    continue;
+                                }
+                                // Still insisting on a look that can't show anything
+                                // new: wait for something to happen instead.
+                                (Some((d, _)), true) if d.look => Intent::Wait {
+                                    duration: WorldDuration::minutes(30),
+                                    until: tn_core::WaitUntil::Disturbed,
+                                },
+                                _ => intent,
+                            };
+                            self.commit(&intent);
                             return Ok(TurnOutput {
                                 records,
                                 intent,
@@ -937,6 +994,7 @@ impl Mind for LlmMind {
             req.messages.push(Message::tool_results(results));
         }
         // The model never committed to an action; the character hesitates.
+        self.history.lock().unwrap().clear();
         Ok(TurnOutput {
             records,
             intent: Intent::Wait {
