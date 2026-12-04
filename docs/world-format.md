@@ -30,6 +30,7 @@ paragraph.
 | `tone` | The content profile: tone, and how explicit violence and other content may be. Used by the referee and the narrator. |
 | `improvise` | How freely the referee may bring unlisted objects into being when someone reaches for them: `"strict"` (never), `"mundane"` (everyday objects that plausibly belong, nothing valuable or important; the default), or `"free"` (anything plausible). |
 | `summons` | How many summoned people one character may have at once (default 0: nobody can summon). When it's above 0, someone whose power, technology or authority really lets them call a person into being (a summoning spell, a holodeck, a cloning vat) can do it, and the referee decides whether they can. Each summoned person becomes a real character with their own mind, who may serve their summoner, fade after a time, or vanish on leaving the place they were made in. See character props below. |
+| `listens` | Something that hears speech everywhere and may act on it: `"the ship's computer, which obeys spoken commands from the crew"`. See "Speaking to the world" below. |
 | `ruleset` | The mechanics the referee rules by: `"narrative"` (prose rulings, a d20 with bands when a roll is called for; the default), `"d20"` (d20 + modifier against a difficulty class), or `"pbta"` (2d6 + stat: 10+, 7-9, 6-). Anything more specific goes in `[[rulebook]]`. |
 | `dice` | When the referee rolls: `"never"`, `"discretion"` (when an outcome is genuinely uncertain; the default) or `"contested"` (every opposed or uncertain attempt). Rolls are recorded in the log, and the referee must honour them. |
 | `chooser` | Who makes development choices: `"agent"` (the character's own mind; the default), `"human"` (you, on the Progress and choices page), or `"agent_proposes"` (the mind picks and explains, you confirm or change it). A choice or a character's `chooser` prop can override it. |
@@ -54,6 +55,25 @@ name = "Coppermind"
 api = "https://coppermind.net/w/api.php"
 about = "The Cosmere wiki: magic systems, people and places."
 ```
+
+### Speaking to the world
+
+Speech normally reaches only the people who hear it. Words go to the referee
+too, who rules how (or whether) anything answers, when:
+
+- a place listens: its `listens` prop is `true` or says what listens and what
+  it does (`listens = "the holodeck computer, which runs programs on spoken
+  command"`);
+- a thing there listens, by the same prop (a password door, a voice-locked
+  safe, a magic mirror);
+- `[world] listens` is set, for something that hears everywhere (a ship's
+  computer, an attentive god);
+- someone speaks to a thing (`to` names it), or to `"world"`, which works even
+  where nothing is known to listen.
+
+Whispers reach listeners only when spoken to them. The referee can make
+something start listening during the story (`listens` set by a ruling).
+When nothing answers, the speaker notices nothing beyond their own words.
 
 ### The director
 

@@ -709,6 +709,75 @@ struct Redescribe {
     events: Option<usize>,
 }
 
+/// The prop on a place or thing that hears speech and may act on it: true,
+/// or what it is and what it does ("obeys voice commands from the crew").
+pub const LISTENS: &str = "listens";
+
+/// The addressee that means the world itself.
+pub const WORLD: &str = "world";
+
+/// What hears words `speaker` says, besides the people present, if anything
+/// does: speech to the world itself, to a thing, or where a place, a thing
+/// there or the whole world listens.
+pub fn listeners(
+    state: &WorldState,
+    speaker: &EntityId,
+    to: Option<&str>,
+    volume: Volume,
+    world: &str,
+) -> Option<String> {
+    let listens = |e: &tn_core::Entity| match e.props.get(LISTENS) {
+        Some(Value::Bool(true)) => Some(format!("{} [{}]", e.name, e.id)),
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            Some(format!("{} [{}] ({})", e.name, e.id, s.trim()))
+        }
+        _ => None,
+    };
+    let loc = state.location_of(speaker)?;
+    let addressed = to.map(str::trim).filter(|t| !t.is_empty());
+    let mut heard = Vec::new();
+    if let Some(t) = addressed {
+        let bare = t.trim_start_matches("the ").to_lowercase();
+        if bare == WORLD || bare == "system" {
+            heard.push(if world.is_empty() {
+                "the world itself, addressed directly: decide whether anything in this world would hear and answer".to_owned()
+            } else {
+                world.to_owned()
+            });
+        } else if let Some(id) = find(state, speaker, t)
+            && let Some(e) = state.get(&id)
+            && e.kind != EntityKind::Character
+        {
+            heard.push(
+                listens(e).unwrap_or_else(|| format!("{} [{}], spoken to directly", e.name, e.id)),
+            );
+        }
+    }
+    if volume != Volume::Whisper {
+        if !world.is_empty() && heard.is_empty() {
+            heard.push(world.to_owned());
+        }
+        if let Some(l) = state.get(loc).and_then(listens) {
+            heard.push(l);
+        }
+        let mut stack: Vec<&EntityId> = vec![loc];
+        while let Some(c) = stack.pop() {
+            for e in state.contents(c) {
+                if e.kind != EntityKind::Character
+                    && let Some(l) = listens(e)
+                    && !heard.contains(&l)
+                {
+                    heard.push(l);
+                }
+                if e.kind != EntityKind::Exit {
+                    stack.push(&e.id);
+                }
+            }
+        }
+    }
+    (!heard.is_empty()).then(|| heard.join("; "))
+}
+
 /// The prop naming who summoned someone.
 pub const SUMMONED_BY: &str = "summoned_by";
 
@@ -1324,6 +1393,8 @@ pub struct Resolver {
     review: Option<String>,
     /// How many summoned people one character may have at once.
     summons: u32,
+    /// What hears speech everywhere, if anything.
+    listens: String,
 }
 
 /// Rules passages shown with every ruling, before any search.
@@ -1424,6 +1495,7 @@ impl Resolver {
             wikis: None,
             review: None,
             summons: 0,
+            listens: String::new(),
         }
     }
 
@@ -1447,6 +1519,7 @@ impl Resolver {
         self.rule_chunks = tn_world::rule_chunks(&wf.rulebook, 1200);
         self.review = wf.world.review.clone();
         self.summons = wf.world.summons;
+        self.listens = wf.world.listens.trim().to_owned();
         self
     }
 
@@ -1568,10 +1641,30 @@ impl Resolver {
                 s.intent = Intent::Move { exit: meant };
             }
             let s = &s;
+            // Words something listening hears also go to the referee, who
+            // rules on how (or whether) it answers.
+            let heard = match &s.intent {
+                Intent::Say { text, to, volume } => {
+                    listeners(&work, &s.actor, to.as_ref().map(EntityId::as_str), *volume, &self.listens)
+                        .map(|who| Submitted {
+                            actor: s.actor.clone(),
+                            intent: Intent::Act {
+                                description: format!(
+                                    "say{}: \"{text}\" (heard by {who}. Rule only how they respond, if at all; the words themselves were already heard. If nothing responds, leave actor_text and public_text empty.)",
+                                    to.as_ref()
+                                        .map(|t| format!(" to {t}"))
+                                        .unwrap_or_default()
+                                ),
+                            },
+                        })
+                }
+                _ => None,
+            };
             match fast_path_with(&mut work, &s.actor, &s.intent, self.improvise) {
                 Fast::Done(effects, d) => {
                     res.effects.extend(effects);
                     res.durations.insert(s.actor.clone(), d);
+                    pending.extend(heard);
                 }
                 Fast::NeedsRuling => pending.push(s.clone()),
             }
@@ -1766,7 +1859,7 @@ impl Resolver {
              - Attempts listed together happen at the same moment; rule them together.\n\
              - {improvise}\n\
              - {summon}\n\
-             - Change the world only through state_changes, using ids that exist. Opening a container: set_prop closed=false. Unlocking: set_prop locked=false. Revealing something hidden: set_prop hidden=null. Someone finds a hidden way out that others haven't: add their id to its revealed_to list instead. Someone watching or listening at a way out (peeking through a curtain, an ear to a door, an eye to a keyhole): set_prop watching=<the exit's id> on them, and from then on they perceive the far side as far as the way allows; null ends it (moving away ends it by itself). What a way lets through is its through prop: \"open\" (sight and sound), \"sound\", \"muffled\" or \"none\"; change it when a door opens, a curtain is drawn back, a hole is knocked through. Picking something up: move_to the character. Someone dies: set_prop dead=true on them (only for death, not for being hurt or knocked out).\n\
+             - Change the world only through state_changes, using ids that exist. Opening a container: set_prop closed=false. Unlocking: set_prop locked=false. Revealing something hidden: set_prop hidden=null. Someone finds a hidden way out that others haven't: add their id to its revealed_to list instead. Someone watching or listening at a way out (peeking through a curtain, an ear to a door, an eye to a keyhole): set_prop watching=<the exit's id> on them, and from then on they perceive the far side as far as the way allows; null ends it (moving away ends it by itself). What a way lets through is its through prop: \"open\" (sight and sound), \"sound\", \"muffled\" or \"none\"; change it when a door opens, a curtain is drawn back, a hole is knocked through. Picking something up: move_to the character. Someone dies: set_prop dead=true on them (only for death, not for being hurt or knocked out). Something that from now on hears and may act on spoken words (a voice lock set, a spirit bound to a place, a computer found to answer): set_prop listens on it, to true or a few words on what it does.\n\
              - Something the world itself will do later because of this (a guard due back, a fuse burning down): put it in later, and it will happen then, with any state_changes it makes (a door locking itself). Characters' own choices never go there. inspect looks up anything or anyone elsewhere.\n\
              - The world can be changed by anyone with the power to change it. Something damaged, built, carved or left behind that should stay part of the scene: create it as an item with props fixed=true (rubble, a scorch mark, a carved sigil), or set_prop or destroy what's there. A wall smashed through, a tunnel dug, a portal opened: open_way, to the place it leads into if it exists, or with a hint for somewhere new. A door torn off or a passage caved in: set_prop on the exit or destroy it. Changes to things and people last too: set_prop or rename them, and when a change alters how a place, a thing or a person looks as a whole (a fire, a flood, a ceiling fallen in, a blade reforged, a face scarred, someone turned to stone), ask for it to be redescribed with redescribe, saying what changed and how many recent events to read. Only rule a change the actor really could make.\n\
              - Do not invent major new places or people except as above. Stay consistent with the established facts and recent events; do not contradict them.\n\

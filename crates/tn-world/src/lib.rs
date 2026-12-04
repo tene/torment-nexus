@@ -126,6 +126,11 @@ pub struct WorldMeta {
     /// can.
     #[serde(default)]
     pub summons: u32,
+    /// Something that hears speech everywhere and may act on it: "the ship's
+    /// computer, which obeys the crew's spoken commands". Empty: nothing
+    /// does. Places and things can listen on their own with a `listens` prop.
+    #[serde(default)]
+    pub listens: String,
     /// When the referee rolls dice.
     #[serde(default)]
     pub dice: DicePolicy,
