@@ -10,7 +10,7 @@ use tn_core::{EntityId, Intent, Volume, WaitUntil, WorldDuration};
 use tn_llm::mock::MockBackend;
 use tn_llm::{CallContext, Gateway, LlmBackend, LlmConfig, MemorySink};
 use tn_sim::{Engine, EngineConfig, Mind, Resolver, ScriptedMind};
-use tn_store::Store;
+use tn_store::{EventQuery, Store};
 use tn_world::WorldFile;
 
 const WORLD: &str = r#"
@@ -41,7 +41,14 @@ id = "ada"
 name = "Ada"
 in = "holodeck"
 description = "An engineer."
-knows = ["bo"]
+knows = ["bo", "cy"]
+
+[[character]]
+id = "cy"
+name = "Cy"
+in = "holodeck"
+description = "A lieutenant."
+knows = ["ada"]
 
 [[character]]
 id = "bo"
@@ -117,10 +124,13 @@ async fn the_world_hears_spoken_commands() {
     minds.insert(
         "ada".into(),
         Arc::new(ScriptedMind::new(vec![
+            // Talk to someone here is just talk, even on the holodeck.
+            say("Ready to spar, Cy?", Some("cy")),
             say("Computer, run the fencing salle program.", None),
             wait.clone(),
         ])),
     );
+    minds.insert("cy".into(), Arc::new(ScriptedMind::new(vec![wait.clone()])));
     minds.insert(
         "bo".into(),
         Arc::new(ScriptedMind::new(vec![
@@ -140,7 +150,7 @@ async fn the_world_hears_spoken_commands() {
         minds,
         resolver,
         EngineConfig {
-            max_beats: Some(8),
+            max_beats: Some(40),
             ..EngineConfig::default()
         },
     )
@@ -194,5 +204,27 @@ async fn the_world_hears_spoken_commands() {
     assert!(
         !bo.iter().any(|t| t.contains("nothing comes of it")),
         "silence when nothing answers: {bo:#?}"
+    );
+    // Unanswered words leave nothing in the log beyond the speech.
+    let events = store
+        .events(branch.id, &EventQuery::default())
+        .await
+        .unwrap();
+    let outcomes: Vec<String> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            tn_core::EventKind::Outcome { summary, .. } => Some(summary.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !outcomes.iter().any(|o| o.contains("heard by")),
+        "{outcomes:#?}"
+    );
+    assert!(
+        outcomes.iter().any(
+            |o| o.starts_with("What listens answers Ada [ada] (success): The computer chirps.")
+        ),
+        "{outcomes:#?}"
     );
 }

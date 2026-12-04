@@ -71,7 +71,8 @@ too, who rules how (or whether) anything answers, when:
 - someone speaks to a thing (`to` names it), or to `"world"`, which works even
   where nothing is known to listen.
 
-Whispers reach listeners only when spoken to them. The referee can make
+Words addressed to a person are conversation, and only reach a listener
+when spoken to it. Whispers reach listeners only when spoken to them. The referee can make
 something start listening during the story (`listens` set by a ruling).
 When nothing answers, the speaker notices nothing beyond their own words.
 
