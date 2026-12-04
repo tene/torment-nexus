@@ -266,6 +266,13 @@ fn fast_path_with(
             let before = state.clone();
             // Leaving a hiding place ends the hiding (unseen, as they slip away).
             let mut ops = visibility::end_hiding(state, actor);
+            // Taking a hidden way gives it away to whoever sees them go.
+            let mut saw: Vec<EntityId> = perceive::bystanders(state, actor)
+                .into_iter()
+                .filter(|b| visibility::sees(state, b, actor))
+                .collect();
+            saw.push(actor.clone());
+            ops.extend(crate::describe::reveal_exit(&e, &saw));
             ops.push(StateOp::MoveTo {
                 entity: actor.clone(),
                 container: id.clone(),
@@ -1032,7 +1039,7 @@ impl Resolver {
         let Some(loc) = location_of(state, actor) else {
             return Ok(None);
         };
-        let exits = crate::describe::exits_at(state, &loc.id);
+        let exits = crate::describe::visible_exits(state, &loc.id, actor);
         let found = find(state, actor, wanted);
         if exits.is_empty()
             || found
@@ -1302,7 +1309,7 @@ impl Resolver {
              - Failure and partial success are normal. Prefer outcomes that keep the story moving (\"yes, but\" or \"no, and\").\n\
              - Attempts listed together happen at the same moment; rule them together.\n\
              - {improvise}\n\
-             - Change the world only through state_changes, using ids that exist. Opening a container: set_prop closed=false. Unlocking: set_prop locked=false. Revealing something hidden: set_prop hidden=null. Picking something up: move_to the character. Someone dies: set_prop dead=true on them (only for death, not for being hurt or knocked out).\n\
+             - Change the world only through state_changes, using ids that exist. Opening a container: set_prop closed=false. Unlocking: set_prop locked=false. Revealing something hidden: set_prop hidden=null. Someone finds a hidden way out that others haven't: add their id to its revealed_to list instead. Picking something up: move_to the character. Someone dies: set_prop dead=true on them (only for death, not for being hurt or knocked out).\n\
              - Do not invent major new places or people. Stay consistent with the established facts and recent events; do not contradict them.\n\
              - actor_text is addressed to the actor in the second person (\"You...\"). public_text is plain third person about the actor. observers text is addressed to that observer in the second person.\n\
              - Describe only what each person can perceive. Never decide how anyone other than the actor feels, reacts, speaks or what they do: each character decides that on their own turn.\n\
@@ -2025,6 +2032,69 @@ mod tests {
                 .all(|p| p.observer.as_str() == "mara")
         );
         assert!(!visibility::is_hidden(s.get(&"mara".into()).unwrap()));
+    }
+
+    #[test]
+    fn hidden_ways_out_stay_unseen_until_found() {
+        let mut s = world(); // tobin and hollis in the tavern
+        let prop = |s: &mut WorldState, key: &str, value: Value| {
+            s.apply(&StateOp::SetProp {
+                entity: "trapdoor".into(),
+                key: key.into(),
+                value,
+            })
+            .unwrap()
+        };
+        prop(&mut s, "hidden", json!(true));
+        let (tobin, hollis) = (EntityId::from("tobin"), EntityId::from("hollis"));
+        let view = look_around(&s, &tobin);
+        assert!(view.contains("the door to the square"), "{view}");
+        assert!(!view.contains("[trapdoor]"), "{view}");
+        assert!(
+            !crate::describe::reachable(&s, &tobin)
+                .iter()
+                .any(|e| e.id.as_str() == "trapdoor")
+        );
+        let take = |s: &mut WorldState| {
+            run(
+                s,
+                "tobin",
+                Intent::Move {
+                    exit: "the trapdoor behind the bar".into(),
+                },
+            )
+        };
+        let (e, _) = take(&mut s);
+        assert!(e[0].ops.is_empty(), "{:?}", e[0].ops);
+        assert_eq!(s.location_of(&tobin), Some(&"tavern".into()));
+
+        // Tobin finds it; Hollis still doesn't know it's there.
+        prop(&mut s, "revealed_to", json!(["tobin"]));
+        assert!(look_around(&s, &tobin).contains("[trapdoor]"));
+        assert!(!look_around(&s, &hollis).contains("[trapdoor]"));
+        // Hollis watches him go down it, and so learns of it.
+        let (e, _) = take(&mut s);
+        assert_eq!(
+            s.get(&"tobin".into()).unwrap().container,
+            Some("trapdoor".into())
+        );
+        assert!(
+            e[0].ops
+                .iter()
+                .any(|op| matches!(op, StateOp::SetProp { key, .. } if key == "revealed_to"))
+        );
+        assert_eq!(
+            visibility::revealed_to(s.get(&"trapdoor".into()).unwrap()),
+            [tobin.clone(), hollis.clone()]
+        );
+        assert!(look_around(&s, &hollis).contains("[trapdoor]"));
+
+        // Revealed to everyone.
+        prop(&mut s, "hidden", Value::Null);
+        assert!(crate::describe::exit_seen(
+            s.get(&"trapdoor".into()).unwrap(),
+            &"mara".into()
+        ));
     }
 
     #[tokio::test]
