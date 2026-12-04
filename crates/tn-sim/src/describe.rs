@@ -338,16 +338,18 @@ pub fn look_around(state: &WorldState, observer: &EntityId) -> String {
         .into_iter()
         .filter(|c| &c.id != observer && crate::visibility::sees(state, observer, &c.id))
         .map(|c| {
-            format!(
-                "{}{}: {}",
-                recognize::label(state, observer, c),
-                if crate::timetravel::is_dead(c) {
-                    " (dead)"
-                } else {
-                    ""
-                },
-                description(c)
-            )
+            let dead = if crate::timetravel::is_dead(c) {
+                " (dead)"
+            } else {
+                ""
+            };
+            let label = recognize::label(state, observer, c);
+            // A stranger's label is already how they look.
+            if recognize::knows(state, observer, &c.id) {
+                format!("{label}{dead}: {}", description(c))
+            } else {
+                format!("{label}{dead}")
+            }
         })
         .collect();
     if !people.is_empty() {

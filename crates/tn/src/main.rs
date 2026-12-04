@@ -69,6 +69,31 @@ enum Cmd {
     Calls {
         #[arg(long, default_value_t = 20)]
         limit: u32,
+        /// Only calls for this role (player, resolver, ...).
+        #[arg(long)]
+        role: Option<String>,
+        /// Only calls for this character id.
+        #[arg(long)]
+        actor: Option<String>,
+        /// Only calls that failed.
+        #[arg(long)]
+        errors: bool,
+        /// One JSON object per line (without the full request and response).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show an event and the model call behind it: the prompt it was given
+    /// and what it answered.
+    Why {
+        #[arg(long)]
+        world: String,
+        #[arg(long)]
+        branch: Option<String>,
+        /// The event's seq, as `tn log` prints it.
+        seq: u64,
+        /// Print the whole prompt instead of its end.
+        #[arg(long)]
+        full: bool,
     },
     /// Print one LLM call in full, as JSON.
     Call { id: String },
@@ -182,6 +207,10 @@ enum Cmd {
         /// Include state changes and private records.
         #[arg(long)]
         all: bool,
+        /// One JSON object per line: whole events, or (with --character)
+        /// what they perceived and their private records.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -271,8 +300,45 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Calls { limit } => {
-            for c in store.recent_calls(limit).await? {
+        Cmd::Calls {
+            limit,
+            role,
+            actor,
+            errors,
+            json,
+        } => {
+            let calls = store.recent_calls(limit.max(1) * 10).await?;
+            let calls = calls
+                .into_iter()
+                .filter(|c| role.as_ref().is_none_or(|r| &c.context.role == r))
+                .filter(|c| {
+                    actor
+                        .as_ref()
+                        .is_none_or(|a| c.context.actor.as_ref() == Some(a))
+                })
+                .filter(|c| !errors || c.error.is_some())
+                .take(limit as usize);
+            for c in calls {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "id": c.id.to_string(),
+                            "finished_at_ms": c.finished_at_ms,
+                            "role": c.context.role,
+                            "actor": c.context.actor,
+                            "branch": c.context.branch,
+                            "profile": c.profile,
+                            "model": c.model,
+                            "cost_usd": c.cost_usd,
+                            "input_tokens": c.usage.input_tokens,
+                            "output_tokens": c.usage.output_tokens,
+                            "attempts": c.attempts,
+                            "error": c.error,
+                        })
+                    );
+                    continue;
+                }
                 let status = c.error.as_deref().map_or("ok".to_owned(), |e| {
                     format!("error: {}", e.chars().take(60).collect::<String>())
                 });
@@ -544,20 +610,38 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Why {
+            world,
+            branch,
+            seq,
+            full,
+        } => {
+            let (_, b) = show::find_branch(&store, &world, branch.as_deref()).await?;
+            let names = show::Names::load(&store, b.id).await?;
+            show::why(&store, b.id, seq, full, &names).await
+        }
         Cmd::Log {
             world,
             branch,
             character,
             all,
+            json,
         } => {
             let (_, b) = show::find_branch(&store, &world, branch.as_deref()).await?;
             let names = show::Names::load(&store, b.id).await?;
             match character {
+                Some(c) if json => show::character_log_json(&store, b.id, &c, &names).await,
                 Some(c) => show::character_log(&store, b.id, &c, &names).await,
                 None => {
                     for ev in store.events(b.id, &tn_store::EventQuery::default()).await? {
+                        if json {
+                            if all || show::event_line(&ev, &names, false).is_some() {
+                                println!("{}", serde_json::to_string(&ev)?);
+                            }
+                            continue;
+                        }
                         if let Some(line) = show::event_line(&ev, &names, all) {
-                            println!("{line}");
+                            println!("#{:<5} {line}", ev.seq);
                         }
                     }
                     Ok(())

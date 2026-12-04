@@ -39,6 +39,8 @@ export ANTHROPIC_API_KEY=...          # or whatever variables your backends name
 ./target/release/tn log --world "The Amulet" --character mara      # what Mara experienced
 ./target/release/tn log --world "The Amulet" --all                 # everything, hidden truths included
 ./target/release/tn health --world "The Amulet"                    # who is stuck, failing or idle; calls by role (--json)
+./target/release/tn why --world "The Amulet" 42                    # event #42 (as tn log numbers it) and the prompt and reply behind it
+./target/release/tn calls --role player --errors --json            # recent model calls, filtered; tn log --json too
 ./target/release/tn story --world "The Amulet" --character mara --render --max-usd 1   # narrate Mara's story
 ./target/release/tn serve                                          # log browser and story reader at http://127.0.0.1:8080/
 ```

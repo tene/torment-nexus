@@ -60,6 +60,8 @@ pub struct Resolution {
     pub rulings: Vec<(String, String, Vec<String>, Option<LlmCallId>)>,
     /// Why the ruling was escalated to the review model, if it was.
     pub reviewed: Option<(String, Option<LlmCallId>)>,
+    /// Things set to happen later: (place, after how long, what happens).
+    pub later: Vec<(EntityId, WorldDuration, String, Option<LlmCallId>)>,
 }
 
 fn outcome_kind(
@@ -564,6 +566,18 @@ struct Ruling {
     facts: Vec<String>,
     #[serde(default)]
     rulings: Vec<Precedent>,
+    #[serde(default)]
+    later: Vec<Later>,
+}
+
+/// Something the world will do later because of this ruling.
+#[derive(Debug, Deserialize)]
+struct Later {
+    #[serde(default = "default_secs")]
+    after_seconds: i64,
+    #[serde(default)]
+    location: Option<String>,
+    text: String,
 }
 
 /// A ruling worth keeping, so later ones agree with it.
@@ -619,7 +633,7 @@ fn resolve_tool() -> ToolDef {
                         "properties": {
                             "actor": {"type": "string", "description": "The acting character's id."},
                             "result": {"type": "string", "enum": ["success", "partial", "failure"]},
-                            "actor_text": {"type": "string", "description": "What the actor experiences, second person, past or present tense, 1-3 sentences."},
+                            "actor_text": {"type": "string", "description": "What the actor experiences, second person, past or present tense, 1-3 sentences. On a failure or partial result, say what stopped them as they would notice it (\"the lid won't budge: it's locked\"), so they can try something else."},
                             "public_text": {"type": "string", "description": "What onlookers present see, third person, using the actor's name. Empty if nobody would notice."},
                             "hidden_truth": {"type": "string", "description": "Anything true that nobody present perceives. Optional."},
                             "duration_seconds": {"type": "integer", "description": "How long the action takes in the world."},
@@ -635,6 +649,11 @@ fn resolve_tool() -> ToolDef {
                         "required": ["actor", "result", "actor_text", "public_text", "duration_seconds"]
                     }
                 },
+                "later": {"type": "array", "description": "Things the world itself will do later because of these outcomes (a guard due back, a fuse burning down, a pot boiling over). Each is told, when it comes, to whoever is at the place then. Optional.", "items": {"type": "object", "properties": {
+                    "after_seconds": {"type": "integer", "description": "How long from now."},
+                    "location": {"type": "string", "description": "The place's id; default where these attempts happen."},
+                    "text": {"type": "string", "description": "What happens, as people there would perceive it, third person."}
+                }, "required": ["after_seconds", "text"]}},
                 "facts": {"type": "array", "items": {"type": "string"}, "description": "New, lasting facts about the world you established while ruling (names, histories, details). Optional."},
                 "rulings": {"type": "array", "description": "Non-obvious rulings later ones should agree with: how a power works, what something costs, what a skill allows. Optional.", "items": {"type": "object", "properties": {
                     "question": {"type": "string", "description": "The general question, e.g. \"Can a Coinshot push on metal inside a person's body?\""},
@@ -661,6 +680,67 @@ fn roll_tool() -> ToolDef {
             "required": ["expr", "reason"]
         }),
     }
+}
+
+fn inspect_tool() -> ToolDef {
+    ToolDef {
+        name: "inspect".into(),
+        description: "Look up anything or anyone anywhere in the world as it stands now: where it is, its properties \
+                      and what it holds. Use it to check facts outside this place before ruling."
+            .into(),
+        input_schema: json!({"type": "object", "properties": {"entity": {"type": "string", "description": "An id, or a name."}}, "required": ["entity"]}),
+    }
+}
+
+/// The referee's view of one entity anywhere: where it is, its props and
+/// what it holds.
+pub fn inspect(state: &WorldState, wanted: &str) -> Result<String, String> {
+    let w = wanted.trim().trim_matches(|c| c == '[' || c == ']');
+    let e = state.get(&w.into()).or_else(|| {
+        let lw = crate::describe::normalize(w);
+        state
+            .entities
+            .values()
+            .find(|e| crate::describe::normalize(&e.name) == lw)
+    });
+    let Some(e) = e else {
+        return Err(format!("Nothing called {wanted:?} exists."));
+    };
+    let mut chain = Vec::new();
+    let mut at = e.container.clone();
+    while let Some(c) = at {
+        let Some(ce) = state.get(&c) else { break };
+        chain.push(format!("{} [{}]", ce.name, ce.id));
+        at = ce.container.clone();
+        if chain.len() > 8 {
+            break;
+        }
+    }
+    let mut props = e.props.clone();
+    props.remove("sheet");
+    let mut out = format!(
+        "{} [{}] ({:?}){}\n{}",
+        e.name,
+        e.id,
+        e.kind,
+        if chain.is_empty() {
+            String::new()
+        } else {
+            format!(" in {}", chain.join(", in "))
+        },
+        serde_json::to_string(&props).unwrap_or_default()
+    );
+    if let Some(t) = &e.target {
+        out.push_str(&format!("\nLeads to: {t:?}"));
+    }
+    let inside: Vec<String> = state
+        .contents(&e.id)
+        .map(|c| format!("{} [{}] ({:?})", c.name, c.id, c.kind))
+        .collect();
+    if !inside.is_empty() {
+        out.push_str(&format!("\nHolds: {}", inside.join(", ")));
+    }
+    Ok(out)
 }
 
 fn review_tool() -> ToolDef {
@@ -1310,6 +1390,7 @@ impl Resolver {
              - Attempts listed together happen at the same moment; rule them together.\n\
              - {improvise}\n\
              - Change the world only through state_changes, using ids that exist. Opening a container: set_prop closed=false. Unlocking: set_prop locked=false. Revealing something hidden: set_prop hidden=null. Someone finds a hidden way out that others haven't: add their id to its revealed_to list instead. Picking something up: move_to the character. Someone dies: set_prop dead=true on them (only for death, not for being hurt or knocked out).\n\
+             - Something the world itself will do later because of this (a guard due back, a fuse burning down): put it in later, and it will happen then. Characters' own choices never go there. inspect looks up anything or anyone elsewhere.\n\
              - Do not invent major new places or people. Stay consistent with the established facts and recent events; do not contradict them.\n\
              - actor_text is addressed to the actor in the second person (\"You...\"). public_text is plain third person about the actor. observers text is addressed to that observer in the second person.\n\
              - Describe only what each person can perceive. Never decide how anyone other than the actor feels, reacts, speaks or what they do: each character decides that on their own turn.\n\
@@ -1366,6 +1447,7 @@ impl Resolver {
             .system_cached(system)
             .user(user)
             .tool(resolve_tool())
+            .tool(inspect_tool())
             .max_tokens(3000);
         if self.dice != DicePolicy::Never {
             req = req.tool(roll_tool());
@@ -1453,6 +1535,7 @@ impl Resolver {
                             Err(e) => Err(e),
                         }
                     }
+                    "inspect" => inspect(work, &arg("entity")),
                     "search_rules" => {
                         let hits = self.search(&arg("query"), &self.rule_chunks, 4).await?;
                         Ok(if hits.is_empty() {
@@ -1496,6 +1579,25 @@ impl Resolver {
                                         region: None,
                                         tags: vec![],
                                     },
+                                    call,
+                                ));
+                            }
+                            for l in ruling.later {
+                                if l.text.trim().is_empty() {
+                                    continue;
+                                }
+                                let place = l
+                                    .location
+                                    .as_deref()
+                                    .map(|p| EntityId::from(p.trim()))
+                                    .filter(|p| {
+                                        work.get(p).is_some_and(|e| e.kind == EntityKind::Location)
+                                    })
+                                    .unwrap_or_else(|| loc.clone());
+                                res.later.push((
+                                    place,
+                                    WorldDuration::secs(l.after_seconds.clamp(1, 7 * 24 * 3600)),
+                                    l.text.trim().to_owned(),
                                     call,
                                 ));
                             }
@@ -2035,6 +2137,26 @@ mod tests {
     }
 
     #[test]
+    fn the_referee_can_inspect_anything_anywhere() {
+        let s = world();
+        let key = inspect(&s, "an iron key").unwrap();
+        assert!(
+            key.starts_with("an iron key [iron_key] (Item) in Hillside Shrine [shrine]"),
+            "{key}"
+        );
+        assert!(key.contains("\"hidden\":true"), "{key}");
+        let chest = inspect(&s, "[chest]").unwrap();
+        assert!(
+            chest.contains("Holds: a silver amulet [amulet] (Item)"),
+            "{chest}"
+        );
+        let tobin = inspect(&s, "tobin").unwrap();
+        assert!(!tobin.contains("sheet"), "{tobin}");
+        assert!(tobin.contains("Holds: a cudgel [cudgel]"), "{tobin}");
+        assert!(inspect(&s, "a dragon").is_err());
+    }
+
+    #[test]
     fn hidden_ways_out_stay_unseen_until_found() {
         let mut s = world(); // tobin and hollis in the tavern
         let prop = |s: &mut WorldState, key: &str, value: Value| {
@@ -2289,7 +2411,13 @@ mod tests {
             let tools: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
             assert_eq!(
                 tools,
-                ["resolve", "roll", "search_rules", "search_precedents"],
+                [
+                    "resolve",
+                    "inspect",
+                    "roll",
+                    "search_rules",
+                    "search_precedents"
+                ],
                 "the same tools every step"
             );
             seen.lock()
@@ -2504,7 +2632,10 @@ Burning tin sharpens the senses.
             reqs[0].1
         );
         // The reviewer starts fresh, without the option to escalate again.
-        assert_eq!(reqs[1].0, ["resolve", "wiki_search", "wiki_page"]);
+        assert_eq!(
+            reqs[1].0,
+            ["resolve", "inspect", "wiki_search", "wiki_page"]
+        );
         assert!(
             reqs[1]
                 .1

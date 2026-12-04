@@ -192,6 +192,163 @@ pub fn event_line(ev: &Event, n: &Names, all: bool) -> Option<String> {
 }
 
 /// What one character experienced: perceptions and private records, interleaved.
+/// What a character perceived and their private records, one JSON object a
+/// line, in order.
+pub async fn character_log_json(
+    store: &Store,
+    branch: BranchId,
+    character: &str,
+    n: &Names,
+) -> Result<()> {
+    let id = n
+        .find(character)
+        .with_context(|| format!("no character {character:?}"))?;
+    let p = store.perspective(branch, id, None).await?;
+    let mut lines: Vec<(u64, u8, serde_json::Value)> = Vec::new();
+    for x in p.perceptions(0).await? {
+        lines.push((
+            x.seq,
+            1,
+            serde_json::json!({"seq": x.seq, "time": x.world_time, "perceived": x.text, "sense": x.channel, "event": x.event}),
+        ));
+    }
+    for e in p.private_events(0).await? {
+        lines.push((
+            e.seq,
+            0,
+            serde_json::json!({"seq": e.seq, "time": e.world_time, "private": e}),
+        ));
+    }
+    lines.sort_by_key(|(s, o, _)| (*s, *o));
+    for (_, _, l) in lines {
+        println!("{l}");
+    }
+    Ok(())
+}
+
+/// An event and the model call behind it (or behind what caused it).
+pub async fn why(store: &Store, branch: BranchId, seq: u64, full: bool, n: &Names) -> Result<()> {
+    let ev = store
+        .events(
+            branch,
+            &tn_store::EventQuery {
+                after_seq: Some(seq.saturating_sub(1)),
+                up_to: Some(seq),
+                ..Default::default()
+            },
+        )
+        .await?
+        .into_iter()
+        .next()
+        .with_context(|| format!("no event {seq} on this branch"))?;
+    println!(
+        "{}",
+        event_line(&ev, n, true).unwrap_or_else(|| format!("{:?}", ev.kind))
+    );
+    let call_of = |e: &Event| match &e.source {
+        tn_core::Source::Mind { call, .. }
+        | tn_core::Source::Resolver { call }
+        | tn_core::Source::Worldbuilder { call }
+        | tn_core::Source::Narrator { call }
+        | tn_core::Source::Director { call } => *call,
+        _ => None,
+    };
+    let mut at = ev.clone();
+    let mut call = call_of(&at);
+    for _ in 0..4 {
+        if call.is_some() {
+            break;
+        }
+        let Some(parent) = at.caused_by else { break };
+        let Some(p) = store.event(parent).await? else {
+            break;
+        };
+        println!(
+            "caused by #{}: {}",
+            p.seq,
+            event_line(&p, n, true).unwrap_or_default()
+        );
+        call = call_of(&p);
+        at = p;
+    }
+    let Some(id) = call else {
+        println!("\nNo model call made this (source: {:?}).", ev.source);
+        return Ok(());
+    };
+    let Some(c) = store.call(id.0).await? else {
+        println!("\nCall {} isn't in the call log.", id.0);
+        return Ok(());
+    };
+    println!(
+        "\nCall {} · {} · {} ({}) · ${:.4}{}",
+        c.id,
+        c.context.role,
+        c.profile,
+        c.model,
+        c.cost_usd,
+        c.error
+            .as_deref()
+            .map(|e| format!(" · error: {e}"))
+            .unwrap_or_default()
+    );
+    let system = prompt_text(c.request.get("system"));
+    let messages = c.request.get("messages").and_then(|m| m.as_array());
+    let first_user = messages
+        .and_then(|m| {
+            m.iter()
+                .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+        })
+        .map(|m| prompt_text(m.get("content")))
+        .unwrap_or_default();
+    let clip = |t: &str, keep: usize| {
+        let chars: Vec<char> = t.chars().collect();
+        if full || chars.len() <= keep {
+            t.to_owned()
+        } else {
+            format!(
+                "…{}",
+                chars[chars.len() - keep..].iter().collect::<String>()
+            )
+        }
+    };
+    if full && !system.is_empty() {
+        println!("\n--- system ---\n{system}");
+    }
+    println!("\n--- prompt ---\n{}", clip(&first_user, 3000));
+    if let Some(r) = &c.response {
+        let text = r.text();
+        if !text.trim().is_empty() {
+            println!("\n--- reply ---\n{}", text.trim());
+        }
+        for (_, name, input) in r.tool_uses() {
+            println!(
+                "\n--- tool call: {name} ---\n{}",
+                serde_json::to_string_pretty(input)?
+            );
+        }
+    }
+    println!("\n(`tn call {}` prints the whole call as JSON.)", c.id);
+    Ok(())
+}
+
+/// The text in a prompt field: a string, or the text of its content blocks.
+fn prompt_text(v: Option<&serde_json::Value>) -> String {
+    match v {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Array(a)) => a
+            .iter()
+            .filter_map(|b| {
+                b.get("text")
+                    .and_then(|t| t.as_str())
+                    .map(str::to_owned)
+                    .or_else(|| b.get("content").map(|c| prompt_text(Some(c))))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
 pub async fn character_log(
     store: &Store,
     branch: BranchId,

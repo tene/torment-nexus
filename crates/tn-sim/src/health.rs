@@ -76,10 +76,11 @@ pub async fn report(store: &Store, branch: BranchId) -> Result<Health, tn_store:
                 .entry(actor.clone())
                 .or_default()
                 .push((ev.world_time, loops::done(i))),
-            EventKind::Outcome { summary, .. } => outcomes
-                .entry(actor.clone())
-                .or_default()
-                .push(summary.contains(" failed: ")),
+            EventKind::Outcome { summary, .. } => outcomes.entry(actor.clone()).or_default().push(
+                summary.contains(" failed: ")
+                    || summary.contains(" (failure): ")
+                    || summary.ends_with("; no ruling"),
+            ),
             _ => {}
         }
     }
