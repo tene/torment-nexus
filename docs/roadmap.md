@@ -198,12 +198,17 @@ Chosen 2026-12-04, in this order:
   overhearing whispers nearby, concrete hiding places.
 - Beliefs versus truth: what each character believes (lies, rumours,
   secrets), spreading through gossip, visible to the referee.
-- Relationships: per-pair trust and grudges, updated by events and shown
-  to each mind.
+- Done: relationships. Each character's mind records how they feel about
+  others (`regard`, -3 to +3 with a reason); they see it every turn and the
+  referee sees it for the people in a scene.
+- Done: scheduled world changes (`[[schedule]]`: at a time, daily, or once
+  conditions hold; set props, relink exits, move things, announce, nudge
+  characters), and referee rulings that change the world later.
 - Interruptible long actions: a long action or journey cut short when
   something happens.
 - Offscreen routines: cheap daily schedules for people nobody is watching
-  (ties in with attention-weighted scheduling).
+  (ties in with attention-weighted scheduling). `[[schedule]]` with `daily`,
+  `move` and `tell` covers authored routines; generated ones are left.
 - A continuity checker: periodically compares recent events with
   descriptions and facts, and flags or fixes contradictions.
 

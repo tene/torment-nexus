@@ -20,6 +20,7 @@ pub mod mind;
 pub mod perceive;
 pub mod positions;
 pub mod recognize;
+pub mod relations;
 pub mod resolver;
 pub mod timetravel;
 pub mod visibility;

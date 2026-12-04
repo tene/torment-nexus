@@ -42,6 +42,16 @@ pub async fn load(p: &Perspective) -> Result<(Vec<Entry>, Consolidated), SimErro
     for e in p.private_events(0).await? {
         let line = match &e.kind {
             EventKind::Thought { text } => format!("(You thought: {text})"),
+            EventKind::Note { title, body } if title == crate::relations::REGARD => {
+                let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                let score = v["score"].as_i64().unwrap_or(0);
+                format!(
+                    "(You decided you feel {score:+} {} about {}: {})",
+                    crate::relations::word(score),
+                    v["who"].as_str().unwrap_or("someone"),
+                    v["why"].as_str().unwrap_or("")
+                )
+            }
             EventKind::Note { title, body } => format!("(You wrote a note, \"{title}\": {body})"),
             EventKind::Meta(MetaEvent::Whisper { text, .. }) => {
                 format!("[From outside the story, not your own thought: {text}]")

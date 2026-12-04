@@ -50,6 +50,8 @@ pub struct WorldFile {
     pub channels: Vec<ChannelDef>,
     #[serde(default, rename = "watcher")]
     pub watchers: Vec<WatcherDef>,
+    #[serde(default, rename = "schedule")]
+    pub schedules: Vec<ScheduleDef>,
     #[serde(default)]
     pub rulebook: Vec<RulebookDef>,
     #[serde(default, rename = "quest")]
@@ -815,6 +817,108 @@ pub struct SetDef {
     pub value: Option<toml::Value>,
 }
 
+/// `[[schedule]]`: a change the world makes by itself, at a time, every day
+/// at a time, or once conditions hold (a ship docking, a shop opening at
+/// dawn, a guard's shift changing).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleDef {
+    pub id: String,
+    #[serde(default)]
+    pub description: String,
+    /// Once, at this world time: "day 2, 14:00" (or "14:00" for day 1).
+    #[serde(default)]
+    pub at: Option<String>,
+    /// Every day at this time: "06:00".
+    #[serde(default)]
+    pub daily: Option<String>,
+    /// All must hold. Alone, the schedule fires once when they first do; with
+    /// `at` or `daily`, only if they hold at that time.
+    #[serde(default)]
+    pub when: Vec<ConditionDef>,
+    /// Properties to set.
+    #[serde(default)]
+    pub set: Vec<SetDef>,
+    /// Exits to point somewhere else: `{ exit = "airlock", to = "station" }`,
+    /// or `hint` instead of `to` for somewhere unexplored.
+    #[serde(default)]
+    pub link: Vec<LinkDef>,
+    /// Things or people to move: `{ entity = "cart", to = "market" }`.
+    #[serde(default, rename = "move")]
+    pub moves: Vec<MoveDef>,
+    /// What people at a place perceive: `{ at = "dock", text = "..." }`.
+    #[serde(default)]
+    pub announce: Vec<AnnounceDef>,
+    /// A nudge to a character, in their own head: `{ who = "baker", text =
+    /// "Dawn: time to open the shop." }`. Wakes them.
+    #[serde(default)]
+    pub tell: Vec<TellDef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkDef {
+    pub exit: String,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub hint: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveDef {
+    pub entity: String,
+    pub to: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnnounceDef {
+    pub at: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TellDef {
+    pub who: String,
+    pub text: String,
+}
+
+/// Seconds since the world epoch for "day 2, 14:00", "day 2 14:00:30" or
+/// "14:00" (day 1).
+pub fn parse_when(s: &str) -> Option<i64> {
+    let s = s.trim().to_lowercase();
+    let (day, clock) = match s.strip_prefix("day") {
+        Some(rest) => {
+            let rest = rest.trim_start();
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            let day: i64 = rest[..end].parse().ok()?;
+            (day, rest[end..].trim_start_matches([',', ' ']).trim())
+        }
+        None => (1, s.as_str()),
+    };
+    if day < 1 {
+        return None;
+    }
+    Some((day - 1) * 86_400 + parse_clock(clock)?)
+}
+
+/// Seconds into the day for "06:00" or "18:30:15".
+pub fn parse_clock(s: &str) -> Option<i64> {
+    let parts: Vec<&str> = s.trim().split(':').collect();
+    let n = |i: usize| -> Option<i64> { parts.get(i).map_or(Some(0), |p| p.trim().parse().ok()) };
+    if parts.len() < 2 || parts.len() > 3 {
+        return None;
+    }
+    let (h, m, sec) = (n(0)?, n(1)?, n(2)?);
+    ((0..24).contains(&h) && (0..60).contains(&m) && (0..60).contains(&sec))
+        .then_some(h * 3600 + m * 60 + sec)
+}
+
 impl SetDef {
     pub fn op(&self) -> StateOp {
         StateOp::SetProp {
@@ -1195,6 +1299,73 @@ impl WorldFile {
                         "watcher {}: unsupported effect {other}",
                         w.id
                     )));
+                }
+            }
+        }
+        let mut schedules = BTreeSet::new();
+        for s in &self.schedules {
+            let bad = |m: String| Err(WorldError::Invalid(format!("schedule {}: {m}", s.id)));
+            if s.id.is_empty() || !schedules.insert(s.id.as_str()) {
+                return bad("duplicate or empty id".into());
+            }
+            if let Some(a) = &s.at
+                && parse_when(a).is_none()
+            {
+                return bad(format!("at should look like \"day 2, 14:00\", not {a:?}"));
+            }
+            if let Some(d) = &s.daily
+                && parse_clock(d).is_none()
+            {
+                return bad(format!("daily should look like \"06:00\", not {d:?}"));
+            }
+            if s.at.is_some() && s.daily.is_some() {
+                return bad("use at or daily, not both".into());
+            }
+            if s.at.is_none() && s.daily.is_none() && s.when.is_empty() {
+                return bad("needs at, daily or when".into());
+            }
+            let exists = |id: &str| state.get(&id.into()).is_some();
+            for c in &s.when {
+                if !exists(&c.entity) {
+                    return bad(format!("when names unknown {}", c.entity));
+                }
+            }
+            for x in &s.set {
+                if !exists(&x.entity) {
+                    return bad(format!("set names unknown {}", x.entity));
+                }
+            }
+            for l in &s.link {
+                match state.get(&l.exit.as_str().into()) {
+                    Some(e) if e.kind == EntityKind::Exit => {}
+                    _ => return bad(format!("link names unknown exit {}", l.exit)),
+                }
+                match (&l.to, &l.hint) {
+                    (Some(to), _)
+                        if state
+                            .get(&to.as_str().into())
+                            .is_some_and(|e| e.kind == EntityKind::Location) => {}
+                    (Some(to), _) => return bad(format!("link to unknown place {to}")),
+                    (None, Some(h)) if !h.trim().is_empty() => {}
+                    _ => return bad(format!("link {} needs to or hint", l.exit)),
+                }
+            }
+            for m in &s.moves {
+                if !exists(&m.entity) || !exists(&m.to) {
+                    return bad(format!("move names unknown {} or {}", m.entity, m.to));
+                }
+            }
+            for a in &s.announce {
+                if !exists(&a.at) {
+                    return bad(format!("announce at unknown place {}", a.at));
+                }
+            }
+            for t in &s.tell {
+                if !state
+                    .get(&t.who.as_str().into())
+                    .is_some_and(|e| e.kind == EntityKind::Character)
+                {
+                    return bad(format!("tell names unknown character {}", t.who));
                 }
             }
         }
@@ -1638,6 +1809,19 @@ pub async fn load_definition(store: &Store, world: WorldId) -> Result<WorldFile,
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn times() {
+        assert_eq!(parse_when("day 2, 14:00"), Some(86_400 + 14 * 3600));
+        assert_eq!(
+            parse_when("Day 3 06:30:15"),
+            Some(2 * 86_400 + 6 * 3600 + 1815)
+        );
+        assert_eq!(parse_when("08:10"), Some(8 * 3600 + 600));
+        assert_eq!(parse_when("day 0, 08:00"), None);
+        assert_eq!(parse_clock("25:00"), None);
+        assert_eq!(parse_clock("noon"), None);
+    }
     use super::*;
 
     const AMULET: &str = include_str!("../../../worlds/amulet.toml");

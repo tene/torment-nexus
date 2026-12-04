@@ -246,6 +246,8 @@ pub struct Engine {
     sky: Option<(&'static str, Option<String>)>,
     /// When each sleeper will wake if nothing disturbs them.
     sleep_until: BTreeMap<EntityId, WorldTime>,
+    /// World schedules due up to this time have been seen to.
+    schedule_checked: WorldTime,
     /// A judged watcher ended the scenario.
     ended: Option<String>,
     /// Plays factions' offscreen turns, if set.
@@ -267,6 +269,9 @@ pub const SCHEDULED: &str = "scheduled";
 pub struct Scheduled {
     pub at: WorldTime,
     pub text: String,
+    /// State changes that happen then, as the referee wrote them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<tn_core::StateOp>,
 }
 
 /// What is set to happen at `place`, soonest first.
@@ -383,6 +388,7 @@ impl Engine {
             beats_since_judged: 0,
             sky: None,
             sleep_until: BTreeMap::new(),
+            schedule_checked: now,
             ended: None,
             factions: None,
             director: None,
@@ -2163,7 +2169,23 @@ impl Engine {
 }
 
 fn watcher_holds(w: &tn_world::WatcherDef, state: &WorldState) -> bool {
-    w.when.iter().all(|c| {
+    conditions_hold(&w.when, state)
+}
+
+/// Untimed schedules that have fired, kept on the first thing they watch.
+const SCHEDULES_DONE: &str = "schedules_done";
+
+fn schedule_done(state: &WorldState, s: &tn_world::ScheduleDef) -> bool {
+    s.when
+        .first()
+        .and_then(|c| state.get(&c.entity.as_str().into()))
+        .and_then(|e| e.props.get(SCHEDULES_DONE))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(s.id.as_str())))
+}
+
+fn conditions_hold(when: &[tn_world::ConditionDef], state: &WorldState) -> bool {
+    when.iter().all(|c| {
         let id: EntityId = c.entity.as_str().into();
         let at_ok =
             c.at.as_ref()
@@ -2213,6 +2235,7 @@ impl Engine {
     pub async fn step(&mut self) -> Result<Option<StopReason>, SimError> {
         self.handle_deaths().await?;
         self.fire_setters().await?;
+        self.fire_schedules().await?;
         self.fire_rewards().await?;
         if let Some(reason) = self.ended.take() {
             self.meta(MetaEvent::ScenarioEnd {
@@ -2268,6 +2291,15 @@ impl Engine {
         {
             self.now = self.now.max(s);
             self.fire_scheduled().await?;
+            return Ok(None);
+        }
+        // So does something the world itself is set to do.
+        if let Some(s) = self.next_schedule_time()
+            && self.busy.values().min().is_some_and(|t| s <= *t)
+            && self.config.until.is_none_or(|u| s <= u)
+        {
+            self.now = self.now.max(s);
+            self.fire_schedules().await?;
             return Ok(None);
         }
         // So does a change in the sky, if anyone is outdoors to see it.
@@ -2335,6 +2367,11 @@ impl Engine {
                 let been = p.places_been().await?;
                 let map = crate::describe::known_map(seen_state, &who, &been);
                 let mut scene = crate::describe::surroundings(seen_state, &who);
+                let feel = crate::relations::lines(seen_state, &who);
+                if !feel.is_empty() {
+                    scene.push_str("\n\n");
+                    scene.push_str(&feel);
+                }
                 if !map.is_empty() {
                     scene.push_str("\n\n");
                     scene.push_str(&map);
@@ -2446,6 +2483,176 @@ impl Engine {
             return Err(e);
         }
         Ok(None)
+    }
+
+    /// The first time a time-based schedule fires after `after`, if it ever
+    /// does.
+    fn schedule_next(s: &tn_world::ScheduleDef, after: WorldTime) -> Option<WorldTime> {
+        let ms = |secs: i64| WorldTime::EPOCH + WorldDuration::secs(secs);
+        if let Some(at) = s.at.as_deref().and_then(tn_world::parse_when) {
+            let t = ms(at);
+            return (t > after).then_some(t);
+        }
+        let clock = s.daily.as_deref().and_then(tn_world::parse_clock)?;
+        let day = 86_400_000;
+        let first = clock * 1000;
+        // The first day whose firing is after `after`.
+        let k = (after.millis() - first).div_euclid(day) + 1;
+        Some(WorldTime(first + k.max(0) * day))
+    }
+
+    /// When the next timed schedule fires.
+    fn next_schedule_time(&self) -> Option<WorldTime> {
+        self.world
+            .schedules
+            .iter()
+            .filter_map(|s| Self::schedule_next(s, self.schedule_checked))
+            .min()
+    }
+
+    /// Carry out every schedule now due: timed ones whose time has come since
+    /// the last look (if their conditions hold), and untimed ones whose
+    /// conditions have just come to hold (once each).
+    async fn fire_schedules(&mut self) -> Result<(), SimError> {
+        if self.world.schedules.is_empty() {
+            return Ok(());
+        }
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let checked = self.schedule_checked;
+        self.schedule_checked = self.now;
+        let due: Vec<tn_world::ScheduleDef> = self
+            .world
+            .schedules
+            .iter()
+            .filter(|s| {
+                let timed = s.at.is_some() || s.daily.is_some();
+                if timed {
+                    Self::schedule_next(s, checked).is_some_and(|t| t <= self.now)
+                        && conditions_hold(&s.when, &state)
+                } else {
+                    conditions_hold(&s.when, &state) && !schedule_done(&state, s)
+                }
+            })
+            .cloned()
+            .collect();
+        for s in due {
+            self.fire_schedule(&s).await?;
+        }
+        Ok(())
+    }
+
+    async fn fire_schedule(&mut self, s: &tn_world::ScheduleDef) -> Result<(), SimError> {
+        let (_, state) = self.store.head_state(self.branch).await?;
+        let mut ops: Vec<tn_core::StateOp> = s.set.iter().map(|x| x.op()).collect();
+        for l in &s.link {
+            let exit = EntityId::from(l.exit.as_str());
+            let Some(from) = state.get(&exit).and_then(|e| e.container.clone()) else {
+                continue;
+            };
+            let to = match (&l.to, &l.hint) {
+                (Some(to), _) => tn_core::ExitTarget::Location {
+                    id: to.as_str().into(),
+                },
+                (None, Some(h)) => tn_core::ExitTarget::Stub { hint: h.clone() },
+                _ => continue,
+            };
+            ops.push(tn_core::StateOp::Link { exit, from, to });
+        }
+        for m in &s.moves {
+            ops.push(tn_core::StateOp::MoveTo {
+                entity: m.entity.as_str().into(),
+                container: m.to.as_str().into(),
+            });
+        }
+        // An untimed schedule fires once: mark it on what it watches.
+        if s.at.is_none()
+            && s.daily.is_none()
+            && let Some(c) = s.when.first()
+            && let Some(e) = state.get(&c.entity.as_str().into())
+        {
+            let mut done: Vec<serde_json::Value> = e
+                .props
+                .get(SCHEDULES_DONE)
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            done.push(serde_json::json!(s.id));
+            ops.push(tn_core::StateOp::SetProp {
+                entity: e.id.clone(),
+                key: SCHEDULES_DONE.into(),
+                value: serde_json::json!(done),
+            });
+        }
+        tracing::info!(schedule = %s.id, "scheduled change");
+        if !ops.is_empty() {
+            let mut after = state.clone();
+            if let Err((i, e)) = after.apply_all(&ops) {
+                tracing::warn!(schedule = %s.id, op = i, %e, "scheduled change does not apply");
+                return Ok(());
+            }
+            self.write(
+                EventDraft::new(self.now, EventKind::StateChange(ops), Visibility::System)
+                    .source(Source::Engine),
+                vec![],
+            )
+            .await?;
+        }
+        let (_, after) = self.store.head_state(self.branch).await?;
+        let mut perceptions = Vec::new();
+        let mut at = None;
+        for a in &s.announce {
+            let place = EntityId::from(a.at.as_str());
+            at.get_or_insert_with(|| place.clone());
+            for c in crate::describe::characters_at(&after, &place) {
+                perceptions.push(PerceptionDraft::full(
+                    c.id.clone(),
+                    tn_core::Sense::Sight,
+                    a.text.trim().to_owned(),
+                ));
+            }
+        }
+        for t in &s.tell {
+            let who = EntityId::from(t.who.as_str());
+            perceptions.push(PerceptionDraft::full(
+                who.clone(),
+                tn_core::Sense::Proprioception,
+                t.text.trim().to_owned(),
+            ));
+            // A nudge gets their attention.
+            if let Some(b) = self.busy.get_mut(&who)
+                && *b > self.now + WorldDuration::secs(1)
+            {
+                *b = self.now + WorldDuration::secs(1);
+                self.waiting.remove(&who);
+            }
+        }
+        if perceptions.is_empty() && s.description.trim().is_empty() {
+            return Ok(());
+        }
+        self.wake(&perceptions, &[], &after);
+        let mut d = EventDraft::new(
+            self.now,
+            EventKind::Outcome {
+                summary: format!(
+                    "Scheduled: {}",
+                    if s.description.trim().is_empty() {
+                        s.id.as_str()
+                    } else {
+                        s.description.trim()
+                    }
+                ),
+                public_text: String::new(),
+                hidden_truth: None,
+                duration: None,
+            },
+            Visibility::Perceivable,
+        )
+        .source(Source::Engine);
+        if let Some(l) = at {
+            d = d.at(l);
+        }
+        self.write(d, perceptions).await?;
+        Ok(())
     }
 
     /// When the light or the weather next changes over an outdoor place with
@@ -3246,7 +3453,31 @@ impl Engine {
             d
         };
         for (kind, call) in out.records {
+            // A change of heart is kept on the character, for them and the
+            // referee.
+            let regard = match &kind {
+                EventKind::Note { title, body } if title == crate::relations::REGARD => {
+                    serde_json::from_str::<serde_json::Value>(body).ok()
+                }
+                _ => None,
+            };
             self.write(draft(kind, call), vec![]).await?;
+            if let Some(r) = regard {
+                let (_, state) = self.store.head_state(self.branch).await?;
+                match crate::relations::regard(
+                    &state,
+                    who,
+                    r["who"].as_str().unwrap_or(""),
+                    r["score"].as_i64().unwrap_or(0),
+                    r["why"].as_str().unwrap_or(""),
+                ) {
+                    Ok(op) => {
+                        self.write(draft(EventKind::StateChange(vec![op]), call), vec![])
+                            .await?;
+                    }
+                    Err(e) => tracing::info!(character = %who, error = %e, "regard ignored"),
+                }
+            }
         }
         Ok(self
             .write(draft(EventKind::Intent(out.intent), out.call), vec![])
@@ -3499,13 +3730,14 @@ impl Engine {
             )
             .await?;
         }
-        for (place, after, text, call) in res.later {
+        for (place, after, text, changes, call) in res.later {
             let (_, state) = self.store.head_state(self.branch).await?;
             let Some(p) = state.get(&place) else { continue };
             let mut list = scheduled(p);
             list.push(Scheduled {
                 at: self.now + after,
                 text,
+                changes,
             });
             list.sort_by_key(|s| s.at);
             self.write(
@@ -3637,6 +3869,28 @@ impl Engine {
             )
             .await?;
             for s in due {
+                if !s.changes.is_empty() {
+                    let (_, now_state) = self.store.head_state(self.branch).await?;
+                    let mut trial = now_state.clone();
+                    match trial.apply_all(&s.changes) {
+                        Ok(()) => {
+                            self.write(
+                                EventDraft::new(
+                                    self.now,
+                                    EventKind::StateChange(s.changes.clone()),
+                                    Visibility::System,
+                                )
+                                .at(place.id.clone())
+                                .source(Source::Resolver { call: None }),
+                                vec![],
+                            )
+                            .await?;
+                        }
+                        Err((i, e)) => {
+                            tracing::warn!(op = i, %e, "a later change no longer applies")
+                        }
+                    }
+                }
                 let perceptions: Vec<PerceptionDraft> = state
                     .contents(&place.id)
                     .filter(|e| e.kind == EntityKind::Character)
