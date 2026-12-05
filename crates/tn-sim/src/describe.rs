@@ -254,10 +254,17 @@ pub fn surroundings(state: &WorldState, who: &EntityId) -> String {
         }
         None => look_around(state, who),
     };
-    match state.get(who).and_then(crate::body::feeling) {
-        Some(f) => format!("{here}\n{f}"),
-        None => here,
+    let mut out = here;
+    if let Some(me) = state.get(who) {
+        for line in [crate::body::feeling(me), crate::conditions::felt(me)]
+            .into_iter()
+            .flatten()
+        {
+            out.push('\n');
+            out.push_str(&line);
+        }
     }
+    out
 }
 
 /// A character's map: the places they have been and the ways out of each
@@ -377,7 +384,11 @@ pub fn look_around(state: &WorldState, observer: &EntityId) -> String {
                 ""
             };
             let label = recognize::label(state, observer, c);
-            let body = crate::body::visible(c);
+            let mut body: Vec<String> = crate::body::visible(c)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            body.extend(crate::conditions::visible(c));
             let dead = if dead.is_empty() && !body.is_empty() {
                 format!(" ({})", body.join(", "))
             } else {

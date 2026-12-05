@@ -284,6 +284,19 @@ Character props:
 The character's own mind is told how their body feels, and others see
 whether someone is asleep, wounded or dying.
 
+- `conditions`: temporary states such as drunk, drugged, hypnotized or under
+  someone's power, by name. Each has an `effect` (what it does to them,
+  which they feel every turn and the referee weighs), optional `looks` (how
+  others see it at a glance), and how it ends: `until` (a world time such as
+  `"day 1, 22:00"`), `ends_when` (any of `{ apart_from = "<character>" }`,
+  `{ entity = "<id>", not_within = "<id>" }`, `{ entity = "<id>", within =
+  "<id>" }`, `{ at = "<place>" }`; `entity` defaults to the character), or
+  neither, so only a ruling lifts it. `ends_text` is what they notice when it
+  ends. Usually the referee adds and lifts conditions as the story goes, but a
+  character can start with one:
+  `conditions = { "under the Mesmer's suggestion" = { effect = "you must guard
+  the vault door", until = "day 1, 22:00", ends_when = [{ apart_from =
+  "mesmer" }] } }`.
 - `summoned_by`, `serves`, `summoned_until`, `bound_to`: set on someone
   summoned: who called them, whom they obey, the world time in milliseconds
   when they fade away, and the place they vanish on leaving. What they carry

@@ -6,6 +6,7 @@ pub mod body;
 pub mod cartographer;
 pub mod channels;
 pub mod choices;
+pub mod conditions;
 pub mod creation;
 pub mod describe;
 pub mod dice;

@@ -949,6 +949,30 @@ struct RulingOutcome {
     /// A hidden actor stays hidden (the action was quiet and unseen).
     #[serde(default)]
     stays_hidden: bool,
+    /// Temporary conditions this outcome puts on people, or lifts.
+    #[serde(default)]
+    conditions: Vec<ConditionChange>,
+}
+
+/// A condition put on someone (drunk, drugged, hypnotized, under a power),
+/// or lifted.
+#[derive(Debug, Deserialize)]
+struct ConditionChange {
+    #[serde(default)]
+    who: Option<String>,
+    name: String,
+    #[serde(default)]
+    effect: String,
+    #[serde(default)]
+    looks: Option<String>,
+    #[serde(default)]
+    lasts_seconds: Option<i64>,
+    #[serde(default)]
+    ends_when: Vec<crate::conditions::EndCheck>,
+    #[serde(default)]
+    ends_text: Option<String>,
+    #[serde(default)]
+    lift: bool,
 }
 
 fn default_secs() -> i64 {
@@ -980,6 +1004,16 @@ fn resolve_tool() -> ToolDef {
                                 "items": {"type": "object"}
                             },
                             "observers": {"type": "object", "description": "Optional per-observer text, keyed by character id, overriding public_text. Empty string means that observer notices nothing.", "additionalProperties": {"type": "string"}},
+                            "conditions": {"type": "array", "description": "Temporary conditions this outcome puts on people (drunk, drugged, poisoned, hypnotized, mastered, under a spell or a power), or lifts. They see the effect every turn, others see the looks, and the world ends it when its time is up or an ends_when check holds. Optional.", "items": {"type": "object", "properties": {
+                                "who": {"type": "string", "description": "Id of who it affects; default the actor."},
+                                "name": {"type": "string", "description": "A word or two: \"drunk\", \"under Regent's control\"."},
+                                "effect": {"type": "string", "description": "What it does to them, for them and later rulings: \"clumsy, loud, poor judgement\"."},
+                                "looks": {"type": "string", "description": "How it shows to others at a glance, if it does: \"swaying, flushed\". Omit if it doesn't show."},
+                                "lasts_seconds": {"type": "integer", "description": "How long until it wears off; omit if only an ends_when check or a later ruling ends it."},
+                                "ends_when": {"type": "array", "description": "Any of these ends it: {\"apart_from\": id} (no longer in one place with them), {\"entity\": id, \"not_within\": id} (e.g. an amulet no longer on them), {\"entity\": id, \"within\": id}, {\"at\": place id}. entity defaults to the affected person.", "items": {"type": "object"}},
+                                "ends_text": {"type": "string", "description": "What they notice when it ends. Optional."},
+                                "lift": {"type": "boolean", "description": "true to end this condition now instead (sobering up, a cure, a broken spell)."}
+                            }, "required": ["name"]}},
                             "introduced_to": {"type": "array", "items": {"type": "string"}, "description": "Ids of characters who learn the actor's name from this outcome (shown a name tag, told by someone, recognized from a portrait). Optional; hearing someone say a name is handled automatically."},
                             "stays_hidden": {"type": "boolean", "description": "Only for an actor who is hidden: true if they stay hidden because the action was quiet and unseen. Otherwise acting ends their hiding."}
                         },
@@ -1962,7 +1996,7 @@ impl Resolver {
              - Attempts listed together happen at the same moment; rule them together.\n\
              - {improvise}\n\
              - {summon}\n\
-             - Change the world only through state_changes, inside the outcome they belong to, using ids that exist. Narration alone changes nothing: whatever your text says is created, destroyed, moved, renamed or changed needs its state change, or it didn't happen. Opening a container: set_prop closed=false. Unlocking: set_prop locked=false. Revealing something hidden: set_prop hidden=null. Someone finds a hidden way out that others haven't: add their id to its revealed_to list instead. Someone watching or listening at a way out (peeking through a curtain, an ear to a door, an eye to a keyhole): set_prop watching=<the exit's id> on them, and from then on they perceive the far side as far as the way allows; null ends it (moving away ends it by itself). What a way lets through is its through prop: \"open\" (sight and sound), \"sound\", \"muffled\" or \"none\"; change it when a door opens, a curtain is drawn back, a hole is knocked through. Picking something up: move_to the character. Someone dies: set_prop dead=true on them (only for death, not for being hurt or knocked out). Something that from now on hears and may act on spoken words (a voice lock set, a spirit bound to a place, a computer found to answer): set_prop listens on it, to true or a few words on what it does.\n\
+             - Change the world only through state_changes, inside the outcome they belong to, using ids that exist. Narration alone changes nothing: whatever your text says is created, destroyed, moved, renamed or changed needs its state change, or it didn't happen. Opening a container: set_prop closed=false. Unlocking: set_prop locked=false. Revealing something hidden: set_prop hidden=null. Someone finds a hidden way out that others haven't: add their id to its revealed_to list instead. Someone watching or listening at a way out (peeking through a curtain, an ear to a door, an eye to a keyhole): set_prop watching=<the exit's id> on them, and from then on they perceive the far side as far as the way allows; null ends it (moving away ends it by itself). What a way lets through is its through prop: \"open\" (sight and sound), \"sound\", \"muffled\" or \"none\"; change it when a door opens, a curtain is drawn back, a hole is knocked through. Picking something up: move_to the character. Drink, drugs, poison, hypnosis, spells and powers that change how someone acts for a while: add them to the outcome's conditions (with how long, or what ends them), not a prop; lift them there too. Someone dies: set_prop dead=true on them (only for death, not for being hurt or knocked out). Something that from now on hears and may act on spoken words (a voice lock set, a spirit bound to a place, a computer found to answer): set_prop listens on it, to true or a few words on what it does.\n\
              - Something the world itself will do later because of this (a guard due back, a fuse burning down): put it in later, and it will happen then, with any state_changes it makes (a door locking itself). Characters' own choices never go there. inspect looks up anything or anyone elsewhere.\n\
              - The world can be changed by anyone with the power to change it. Something damaged, built, carved or left behind that should stay part of the scene: create it as an item with props fixed=true (rubble, a scorch mark, a carved sigil), or set_prop or destroy what's there. A wall smashed through, a tunnel dug, a portal opened: open_way, to the place it leads into if it exists, or with a hint for somewhere new. A door torn off or a passage caved in: set_prop on the exit or destroy it. Changes to things and people last too: set_prop or rename them, and when a change alters how a place, a thing or a person looks as a whole (a fire, a flood, a ceiling fallen in, a blade reforged, a face scarred, someone turned to stone), ask for it to be redescribed with redescribe, saying what changed and how many recent events to read. Only rule a change the actor really could make.\n\
              - Do not invent major new places or people except as above. Stay consistent with the established facts and recent events; do not contradict them.\n\
@@ -2149,7 +2183,7 @@ impl Resolver {
                 let problem = match parse_ruling(&out.response) {
                     Err(e) => e,
                     Ok(mut ruling) => match fold_stray_changes(&mut ruling).and_then(|()| {
-                        self.apply_ruling(work, pending, &ruling, call, res, bad == 0)
+                        self.apply_ruling(work, pending, &ruling, call, res, bad == 0, now)
                     }) {
                         Ok(()) => {
                             let loc_id = loc.clone();
@@ -2331,6 +2365,7 @@ impl Resolver {
         Ok(None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_ruling(
         &self,
         work: &mut WorldState,
@@ -2339,6 +2374,7 @@ impl Resolver {
         call: Option<LlmCallId>,
         res: &mut Resolution,
         check_claims: bool,
+        now: WorldTime,
     ) -> Result<(), String> {
         let mut next = work.clone();
         let mut effects = Vec::new();
@@ -2372,6 +2408,33 @@ impl Resolver {
                 })
                 .collect::<Result<_, _>>()?;
             let mut ops = ops;
+            for c in &o.conditions {
+                let mut trial = next.clone();
+                trial
+                    .apply_all(&ops)
+                    .map_err(|(i, e)| format!("state change {i} for {}: {e}", s.actor))?;
+                let who = c
+                    .who
+                    .as_deref()
+                    .and_then(|w| {
+                        find(&trial, &s.actor, w)
+                            .or_else(|| trial.get(&w.into()).map(|e| e.id.clone()))
+                    })
+                    .unwrap_or_else(|| s.actor.clone());
+                let cond = (!c.lift).then(|| crate::conditions::Condition {
+                    effect: c.effect.trim().to_owned(),
+                    looks: c.looks.clone().filter(|l| !l.trim().is_empty()),
+                    until: c
+                        .lasts_seconds
+                        .filter(|&t| t > 0)
+                        .map(|t| (now + WorldDuration::secs(t)).millis()),
+                    ends_when: c.ends_when.clone(),
+                    ends_text: c.ends_text.clone().filter(|t| !t.trim().is_empty()),
+                });
+                if let Some(op) = crate::conditions::set(&trial, &who, &c.name, cond.as_ref()) {
+                    ops.push(op);
+                }
+            }
             // Asked once per ruling: a second insistence stands.
             if check_claims
                 && let Some(p) =
