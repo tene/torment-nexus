@@ -207,6 +207,9 @@ Chosen 2026-12-04, in this order:
 - Done: summoning (`[world] summons`): the referee can call people into
   being for a character whose power or access allows it; they get minds,
   may serve the summoner, and can fade after a time or on leaving a place.
+- Done: temporary conditions (`conditions` prop: drunk, drugged, mastered),
+  felt by the character, seen by others, ended by time or by checks such as
+  being apart from whoever imposed them.
 - Done: speaking to the world. Places, things or the whole world can listen
   (`listens`), and speech they hear or speech `to = "world"` goes to the
   referee, so voice commands work.

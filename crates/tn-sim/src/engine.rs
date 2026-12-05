@@ -2258,6 +2258,7 @@ impl Engine {
     pub async fn step(&mut self) -> Result<Option<StopReason>, SimError> {
         self.handle_deaths().await?;
         self.dismiss_summons().await?;
+        self.end_conditions().await?;
         self.fire_setters().await?;
         self.fire_schedules().await?;
         self.fire_rewards().await?;
@@ -2315,6 +2316,15 @@ impl Engine {
         {
             self.now = self.now.max(s);
             self.fire_scheduled().await?;
+            return Ok(None);
+        }
+        // So does a condition wearing off.
+        if let Some(s) = crate::conditions::next_end(&state)
+            && self.busy.values().min().is_some_and(|t| s <= *t)
+            && self.config.until.is_none_or(|u| s <= u)
+        {
+            self.now = self.now.max(s);
+            self.end_conditions().await?;
             return Ok(None);
         }
         // So does a summoned person's time running out.
@@ -3872,6 +3882,30 @@ impl Engine {
                 vec![],
             )
             .await?;
+        }
+        Ok(())
+    }
+
+    /// Lift conditions whose time is up or whose end has come, and tell those
+    /// they lifted from.
+    async fn end_conditions(&mut self) -> Result<(), SimError> {
+        let (_, state) = self.store.head_state(self.branch).await?;
+        for (who, op, texts) in crate::conditions::expired(&state, self.now) {
+            let perceptions: Vec<PerceptionDraft> = texts
+                .into_iter()
+                .map(|t| PerceptionDraft::full(who.clone(), tn_core::Sense::Proprioception, t))
+                .collect();
+            let mut draft = EventDraft::new(
+                self.now,
+                EventKind::StateChange(vec![op]),
+                Visibility::System,
+            );
+            if let Some(l) = state.location_of(&who) {
+                draft = draft.at(l.clone());
+            }
+            self.write(draft, perceptions.clone()).await?;
+            let (_, after) = self.store.head_state(self.branch).await?;
+            self.wake(&perceptions, &[], &after);
         }
         Ok(())
     }
