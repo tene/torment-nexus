@@ -140,7 +140,7 @@ summary keeps new places consistent with the old.
 | `region` | The id of the region it belongs to. |
 | `x`, `y` | Optional position in metres east and north. Places without them are laid out from their exits' directions and travel times, so they are rarely needed. |
 | `outdoors` | `true` for a place under the open sky: bright by day (07:00 to 19:00), dim at twilight, dark at night, and showing the weather. |
-| `spots` | Named spots within the place, as phrases: `["at the bar", "by the hearth", "in the corner booth"]`. People, items and exits can have a `spot` prop saying where they are. To touch, grab, strike or hand something to someone you must be at their spot (the `approach` action moves you; taking or giving something crosses over by itself), and someone at the same spot as a whisperer catches the words. A spot someone approaches that isn't listed is added to the list (in a `strict` world the referee first decides whether it's there). An exit's `spot` is where people arrive through it. Leave it out where it doesn't matter. |
+| `spots` | Named spots within the place, as phrases: `["at the bar", "by the hearth", "in the corner booth"]`. Characters and items can start at one with `spot` (see below), and an exit can have a `spot` prop saying where it opens. To touch, grab, strike or hand something to someone you must be at their spot (the `approach` action moves you; taking or giving something crosses over by itself), and someone at the same spot as a whisperer catches the words. A spot someone approaches that isn't listed is added to the list (in a `strict` world the referee first decides whether it's there). An exit's `spot` is where people arrive through it. Leave it out where it doesn't matter. |
 | `light` | `"bright"`, `"dim"` or `"dark"` at every hour: a windowless cellar or cave is `"dark"`. Leave it out for a lit indoor place. |
 | `props` | Optional table of extra properties. |
 
@@ -200,6 +200,7 @@ containers, valuables, furniture worth searching.
 | `id`, `name` | Required. The name reads naturally in a sentence: "an iron key", "a sealed letter". |
 | `description` | Required. |
 | `in` | Where it is: a location, a character (they carry it), or a container item. Required. |
+| `spot` | Where in its location it lies, from that location's `spots`: `"behind the bar"`. Only for an item whose `in` is a location. |
 | `props` | See below. |
 
 Item props:
@@ -233,6 +234,7 @@ everyday objects into being when someone reaches for them.
 | --- | --- |
 | `id`, `name` | Required. |
 | `in` | Starting location id. Required, unless the character has a `build`. |
+| `spot` | Where in that location they start, from its `spots`: `"by the hearth"`. |
 | `description` | What others see: build, clothes, manner. Its first clause is how strangers see them, so start with a short look: "A wiry woman in a travel-stained green cloak, ...". Required. |
 | `looks` | Optional short look for strangers, overriding the first clause of the description. |
 | `sheet` | Who they are and what they can do: background, personality, skills, limits, what they carry and why. Only their own mind sees it. |
