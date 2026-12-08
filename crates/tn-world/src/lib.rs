@@ -621,6 +621,9 @@ pub struct ItemDef {
     /// The location, character or container that holds it.
     #[serde(rename = "in")]
     pub container: String,
+    /// Where in its location it lies: one of the location's `spots`.
+    #[serde(default)]
+    pub spot: Option<String>,
     /// For example `container = true`, `closed = true`, `locked = true`,
     /// `key = "iron_key"`, `hidden = true`, `fixed = true`.
     #[serde(default)]
@@ -673,6 +676,9 @@ pub struct CharacterDef {
     /// placed by the worldbuilder once built.
     #[serde(rename = "in", default)]
     pub location: String,
+    /// Where in that place they start: one of the location's `spots`.
+    #[serde(default)]
+    pub spot: Option<String>,
     /// Build this character from catalogs before they enter the world.
     #[serde(default)]
     pub build: Option<BuildDef>,
@@ -1070,6 +1076,12 @@ impl WorldFile {
             none_if_blank(&mut e.back_direction);
             none_if_blank(&mut e.direction);
         }
+        for c in &mut self.characters {
+            none_if_blank(&mut c.spot);
+        }
+        for i in &mut self.items {
+            none_if_blank(&mut i.spot);
+        }
     }
 
     pub fn start_time(&self) -> WorldTime {
@@ -1160,6 +1172,26 @@ impl WorldFile {
                 return Err(WorldError::Invalid(format!(
                     "character {} needs a location (in), unless it has a build",
                     c.id
+                )));
+            }
+        }
+        // A spot is somewhere in a place, not in someone's pocket.
+        let is_place = |id: &str| self.locations.iter().any(|l| l.id == id);
+        for (what, id, within, spot) in self
+            .characters
+            .iter()
+            .map(|c| ("character", &c.id, &c.location, &c.spot))
+            .chain(
+                self.items
+                    .iter()
+                    .map(|i| ("item", &i.id, &i.container, &i.spot)),
+            )
+        {
+            if let Some(s) = spot
+                && !is_place(within)
+            {
+                return Err(WorldError::Invalid(format!(
+                    "{what} {id}: `spot = {s:?}` needs `in` to name a location, not {within:?}"
                 )));
             }
         }
@@ -1698,6 +1730,9 @@ impl WorldFile {
             if let Some(l) = &c.looks {
                 props.insert("looks".into(), json!(l));
             }
+            if let Some(s) = &c.spot {
+                props.insert("spot".into(), json!(s));
+            }
             if !c.knows.is_empty() {
                 props.insert("knows".into(), json!(c.knows));
             }
@@ -1738,6 +1773,9 @@ impl WorldFile {
         for i in &self.items {
             let mut props = to_json(&i.props);
             props.insert("description".into(), json!(i.description));
+            if let Some(s) = &i.spot {
+                props.insert("spot".into(), json!(s));
+            }
             ops.push(StateOp::Create {
                 id: i.id.as_str().into(),
                 kind: EntityKind::Item,
@@ -2023,6 +2061,50 @@ Pushes on nearby metal.
         }
         assert_eq!(wf.world.ruleset, Ruleset::D20);
         assert_eq!(wf.choices[0].all_options(&wf.catalog).len(), 4);
+    }
+
+    #[test]
+    fn characters_and_items_start_at_spots() {
+        let world = |item_in: &str| {
+            format!(
+                r#"
+            [world]
+            name = "inn"
+            [[location]]
+            id = "taproom"
+            name = "Taproom"
+            description = "."
+            spots = ["the bar", "the hearth"]
+            [[character]]
+            id = "rye"
+            name = "Rye"
+            description = "."
+            in = "taproom"
+            spot = "the bar"
+            [[item]]
+            id = "knife"
+            name = "a knife"
+            description = "."
+            in = "{item_in}"
+            spot = "the hearth"
+            [[item]]
+            id = "cup"
+            name = "a cup"
+            description = "."
+            in = "taproom"
+            spot = ""
+            "#
+            )
+        };
+        let wf = WorldFile::parse(&world("taproom")).unwrap();
+        let mut state = WorldState::new();
+        state.apply_all(&wf.to_ops()).unwrap();
+        let spot = |id: &str| state.get(&id.into()).unwrap().props.get("spot").cloned();
+        assert_eq!(spot("rye"), Some(json!("the bar")));
+        assert_eq!(spot("knife"), Some(json!("the hearth")));
+        assert_eq!(spot("cup"), None);
+        let e = err(&world("rye"));
+        assert!(e.contains("item knife") && e.contains("spot"), "{e}");
     }
 
     #[test]
